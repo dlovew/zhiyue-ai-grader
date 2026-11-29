@@ -298,6 +298,19 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 .zg-page.is-active { display: grid; }
 .zg-pagehead h2 { margin: 6px 0 0; font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
 .zg-pagehead p { margin: 4px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink3); }
+.zg-advice {
+  display: flex; gap: 10px; margin-top: -6px; padding: 12px 14px; border-radius: 12px;
+  background: var(--z-accent-soft);
+  box-shadow: inset 0 0 0 1px rgba(0, 113, 227, .18);
+}
+.zg-advice-badge {
+  flex: none; height: 20px; padding: 0 7px; border-radius: 6px;
+  display: inline-flex; align-items: center; letter-spacing: .2px;
+  background: var(--z-accent); color: #fff; font-size: 10px; font-weight: 600;
+}
+.zg-advice strong { display: block; font-size: 13px; font-weight: 600; letter-spacing: -.1px; color: var(--z-accent); }
+.zg-advice p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink2); text-wrap: pretty; }
+.zg-advice .zg-advice-time { color: var(--z-orange-ink); font-weight: 500; }
 .zg-section { display: grid; gap: 0; }
 .zg-grouptitle { margin: 0 0 7px 2px; font-size: 11.5px; font-weight: 600; color: var(--z-ink2); }
 .zg-note { margin: 7px 2px 0; font-size: 10.5px; line-height: 1.6; color: var(--z-ink3); text-wrap: pretty; }

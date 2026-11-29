@@ -360,6 +360,11 @@
   .zg-page.is-active { display: grid; }
   .zg-pagehead h2 { margin: 6px 0 0; font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
   .zg-pagehead p { margin: 4px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink3); }
+  .zg-advice { display: flex; gap: 10px; margin-top: -6px; padding: 12px 14px; border-radius: 12px; background: var(--z-accent-soft); box-shadow: inset 0 0 0 1px rgba(0, 113, 227, .18); }
+  .zg-advice-badge { flex: none; height: 20px; padding: 0 7px; display: inline-flex; align-items: center; border-radius: 6px; background: var(--z-accent); color: #fff; font-size: 10px; font-weight: 600; letter-spacing: .2px; }
+  .zg-advice strong { display: block; font-size: 13px; font-weight: 600; letter-spacing: -.1px; color: var(--z-accent); }
+  .zg-advice p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink2); text-wrap: pretty; }
+  .zg-advice .zg-advice-time { color: var(--z-orange-ink); font-weight: 500; }
   .zg-section { display: grid; gap: 0; }
   .zg-grouptitle { margin: 0 0 7px 2px; font-size: 11.5px; font-weight: 600; color: var(--z-ink2); }
   .zg-note { margin: 7px 2px 0; font-size: 10.5px; line-height: 1.6; color: var(--z-ink3); text-wrap: pretty; }
@@ -807,7 +812,14 @@
           <div class="zg-page" data-page="api">
             <div class="zg-pagehead">
               <h2>接口与链路</h2>
-              <p>评分只走多模态直评：把作答图直接交给视觉模型，不做 OCR 中转。</p>
+            </div>
+            <div class="zg-advice" role="note">
+              <span class="zg-advice-badge">建议</span>
+              <div>
+                <strong>优先使用 DeepSeek 官方 API</strong>
+                <p>前缀缓存命中率高，同题连续批改更省 token；官方 deepseek-flash 原生支持图片输入。</p>
+                <p class="zg-advice-time">工作日高峰：北京时间 09:00–12:00、14:00–18:00；其余时段、周末与法定节假日为谷时，价格约为高峰的 5 折。</p>
+              </div>
             </div>
 
             <section class="zg-section">
@@ -817,8 +829,8 @@
                   <div class="zg-rowmain"><span class="zg-rowlabel">平台</span><span class="zg-rowdesc">切换会恢复该平台记住的 Key、模型与思考模式</span></div>
                   <span class="zg-select wide">
                     <select id="api-platform" aria-label="平台预设">
+                      <option value="deepseek" selected>DeepSeek 官方</option>
                       <option value="custom">自定义（手动填写）</option>
-                      <option value="deepseek" selected>DeepSeek</option>
                       <option value="siliconflow">硅基流动</option>
                       <option value="moonshot">Kimi / Moonshot</option>
                       <option value="dashscope">通义千问 / DashScope</option>

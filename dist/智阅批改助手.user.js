@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
-// @version      1.3.7
+// @version      1.3.8
 // @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
@@ -18,7 +18,7 @@
 // ==/UserScript==
 "use strict";
 (() => {
-var ZYGR_VERSION = "1.3.7";
+var ZYGR_VERSION = "1.3.8";
   // src/adapters/zhixue.ts
   var SELECTORS = {
     answerImage: 'div[name="topicImg"] img',
@@ -1766,6 +1766,24 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   // disableThinkingKey / jsonModeKey 为 null 表示不向该平台注入对应字段。
   var BUILTIN_PLATFORM_PRESETS = [
     {
+      id: "deepseek",
+      label: "DeepSeek 官方",
+      endpoint: "https://api.deepseek.com/chat/completions",
+      models: ["deepseek-flash", "deepseek-v4-pro"],
+      authHeader: "bearer",
+      // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
+      // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
+      thinkingFields: {
+        off: { reasoning_effort: "none" },
+        low: { reasoning_effort: "low" },
+        high: { reasoning_effort: "high" },
+        max: { reasoning_effort: "max" }
+      },
+      disableThinkingKey: "thinking",
+      jsonModeKey: "response_format",
+      stream: false
+    },
+    {
       id: "custom",
       label: "自定义（手动填写）",
       endpoint: "",
@@ -1782,24 +1800,6 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       models: ["hy4-flash-free"],
       authHeader: "bearer",
       disableThinkingKey: null,
-      jsonModeKey: "response_format",
-      stream: false
-    },
-    {
-      id: "deepseek",
-      label: "DeepSeek",
-      endpoint: "https://api.deepseek.com/chat/completions",
-      models: ["deepseek-flash", "deepseek-v4-pro"],
-      authHeader: "bearer",
-      // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
-      // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
-      thinkingFields: {
-        off: { reasoning_effort: "none" },
-        low: { reasoning_effort: "low" },
-        high: { reasoning_effort: "high" },
-        max: { reasoning_effort: "max" }
-      },
-      disableThinkingKey: "thinking",
       jsonModeKey: "response_format",
       stream: false
     },
@@ -1893,20 +1893,6 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       models: ["doubao-seed-2-1-lite-260915", "doubao-seed-2-1-turbo-260628"],
       authHeader: "bearer",
       thinkingFields: { off: { thinking: { type: "disabled" } } },
-      disableThinkingKey: "thinking",
-      jsonModeKey: "response_format",
-      stream: false
-    },
-    {
-      id: "qiniu",
-      label: "七牛云 AI（Qiniu）",
-      endpoint: "https://api.qnaigc.com/v1/chat/completions",
-      models: ["deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v3.2-251201"],
-      authHeader: "bearer",
-      // 七牛文档：DeepSeek / Claude 用 thinking.type 开关，Qwen 系用 enable_thinking。
-      // Conatus 是融合模型，底层路由不固定；DeepSeek/Conatus 同时带上 reasoning_effort=none
-      // 做双保险，能覆盖更多底层模型的关闭口径（仍不保证强制思考的路由）。
-      thinkingFields: { off: { thinking: { type: "disabled" }, reasoning_effort: "none" } },
       disableThinkingKey: "thinking",
       jsonModeKey: "response_format",
       stream: false
@@ -2103,23 +2089,6 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   // 已下线的内置平台：预设条目已删除，这里只保留鉴权方式，避免历史配置静默退回 bearer 而失效。
   var LEGACY_PLATFORM_AUTH = { "azure-openai": "api-key" };
 
-  // 七牛云网关（国内 api.qnaigc.com / 海外 api.modelink.ai）下不同模型关闭思考的字段不同：
-  // DeepSeek / Claude 用 thinking.type，Qwen 系用 enable_thinking。用户常把七牛地址填在
-  // 「自定义」里，所以按域名兜底，不要求先切换平台预设。
-  function qiniuThinkingCompat(endpoint, model) {
-    if (!/\/\/(?:api\.qnaigc\.com|api\.modelink\.ai)\//i.test(String(endpoint || ""))) return null;
-    const name = String(model || "");
-    if (/qwen/i.test(name)) {
-      return { disableThinkingKey: "enable_thinking", thinkingValues: {}, thinkingFields: { off: { enable_thinking: false } } };
-    }
-    // DeepSeek / Conatus：thinking.type 为主，reasoning_effort=none 兜底；
-    // Claude 等其他模型只发 thinking.type，避免把不认识的字段塞给上游。
-    const off = /deepseek|conatus/i.test(name)
-      ? { thinking: { type: "disabled" }, reasoning_effort: "none" }
-      : { thinking: { type: "disabled" } };
-    return { disableThinkingKey: "thinking", thinkingValues: {}, thinkingFields: { off } };
-  }
-
   // 把平台预设与服务上的手动覆盖合并成统一的请求档案。
   // 显式字段（service.endpoint / service.model）优先，预设只在其为空时提供建议值。
   function resolveProfile(service) {
@@ -2129,11 +2098,9 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     const legacyAuth = LEGACY_PLATFORM_AUTH[String(src.platform || "")];
     const authHeader = ["bearer", "api-key", "none"].includes(compat.authHeader) ? compat.authHeader : (legacyAuth || preset.authHeader || "bearer");
     const endpoint = normalizeEndpoint(String(src.endpoint || preset.endpoint || ""));
-    // 用户也可能用「自定义」手填火山 / 七牛地址；按域名兜底，套用对应平台的思考字段。
+    // 用户也可能用「自定义」手填火山地址；按域名兜底，按火山预设处理思考字段。
     const volcEndpoint = /\/\/ark\.[^/]*\.volces\.com\//i.test(endpoint);
     const behaviorPreset = volcEndpoint ? (getPlatformPreset("volcengine-chat") || preset) : preset;
-    const qiniuCompat = qiniuThinkingCompat(endpoint, src.model);
-    const thinkingPreset = qiniuCompat ? { ...behaviorPreset, ...qiniuCompat } : behaviorPreset;
     return {
       id: preset.id || "custom",
       label: preset.label || "自定义",
@@ -2146,9 +2113,9 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       apiKey: String(src.apiKey || ""),
       authHeader,
       authHeaderName: authHeader === "api-key" ? "api-key" : "Authorization",
-      disableThinkingKey: Object.prototype.hasOwnProperty.call(compat, "disableThinkingKey") ? compat.disableThinkingKey : (thinkingPreset.disableThinkingKey ?? null),
-      thinkingValues: Object.prototype.hasOwnProperty.call(compat, "thinkingValues") ? normalizeThinkingValues(compat.thinkingValues) : normalizeThinkingValues(thinkingPreset.thinkingValues),
-      thinkingFields: Object.prototype.hasOwnProperty.call(compat, "thinkingFields") ? normalizeThinkingValues(compat.thinkingFields) : normalizeThinkingValues(thinkingPreset.thinkingFields),
+      disableThinkingKey: Object.prototype.hasOwnProperty.call(compat, "disableThinkingKey") ? compat.disableThinkingKey : (behaviorPreset.disableThinkingKey ?? null),
+      thinkingValues: Object.prototype.hasOwnProperty.call(compat, "thinkingValues") ? normalizeThinkingValues(compat.thinkingValues) : normalizeThinkingValues(behaviorPreset.thinkingValues),
+      thinkingFields: Object.prototype.hasOwnProperty.call(compat, "thinkingFields") ? normalizeThinkingValues(compat.thinkingFields) : normalizeThinkingValues(behaviorPreset.thinkingFields),
       jsonModeKey: Object.prototype.hasOwnProperty.call(compat, "jsonModeKey")
         ? compat.jsonModeKey
         : (Object.prototype.hasOwnProperty.call(behaviorPreset, "jsonModeKey") ? behaviorPreset.jsonModeKey : "response_format"),
@@ -3806,6 +3773,19 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 .zg-page.is-active { display: grid; }
 .zg-pagehead h2 { margin: 6px 0 0; font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
 .zg-pagehead p { margin: 4px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink3); }
+.zg-advice {
+  display: flex; gap: 10px; margin-top: -6px; padding: 12px 14px; border-radius: 12px;
+  background: var(--z-accent-soft);
+  box-shadow: inset 0 0 0 1px rgba(0, 113, 227, .18);
+}
+.zg-advice-badge {
+  flex: none; height: 20px; padding: 0 7px; border-radius: 6px;
+  display: inline-flex; align-items: center; letter-spacing: .2px;
+  background: var(--z-accent); color: #fff; font-size: 10px; font-weight: 600;
+}
+.zg-advice strong { display: block; font-size: 13px; font-weight: 600; letter-spacing: -.1px; color: var(--z-accent); }
+.zg-advice p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--z-ink2); text-wrap: pretty; }
+.zg-advice .zg-advice-time { color: var(--z-orange-ink); font-weight: 500; }
 .zg-section { display: grid; gap: 0; }
 .zg-grouptitle { margin: 0 0 7px 2px; font-size: 11.5px; font-weight: 600; color: var(--z-ink2); }
 .zg-note { margin: 7px 2px 0; font-size: 10.5px; line-height: 1.6; color: var(--z-ink3); text-wrap: pretty; }
@@ -4988,7 +4968,14 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
             <div class="zg-page" data-page="api" hidden>
               <div class="zg-pagehead">
                 <h2>\u63A5\u53E3\u4E0E\u94FE\u8DEF</h2>
-                <p>\u8BC4\u5206\u53EA\u8D70\u591A\u6A21\u6001\u76F4\u8BC4\uFF1A\u628A\u4F5C\u7B54\u56FE\u76F4\u63A5\u4EA4\u7ED9\u89C6\u89C9\u6A21\u578B\uFF0C\u4E0D\u505A OCR \u4E2D\u8F6C\u3002</p>
+              </div>
+              <div class="zg-advice" role="note">
+                <span class="zg-advice-badge">\u5EFA\u8BAE</span>
+                <div>
+                  <strong>\u4F18\u5148\u4F7F\u7528 DeepSeek \u5B98\u65B9 API</strong>
+                  <p>\u524D\u7F00\u7F13\u5B58\u547D\u4E2D\u7387\u9AD8\uFF0C\u540C\u9898\u8FDE\u7EED\u6279\u6539\u66F4\u7701 token\uFF1B\u5B98\u65B9 deepseek-flash \u539F\u751F\u652F\u6301\u56FE\u7247\u8F93\u5165\u3002</p>
+                  <p class="zg-advice-time">\u5DE5\u4F5C\u65E5\u9AD8\u5CF0\uFF1A\u5317\u4EAC\u65F6\u95F4 09:00\u201312:00\u300114:00\u201318:00\uFF1B\u5176\u4F59\u65F6\u6BB5\u3001\u5468\u672B\u4E0E\u6CD5\u5B9A\u8282\u5047\u65E5\u4E3A\u8C37\u65F6\uFF0C\u4EF7\u683C\u7EA6\u4E3A\u9AD8\u5CF0\u7684 5 \u6298\u3002</p>
+                </div>
               </div>
               <section class="zg-section">
                 <h3 class="zg-grouptitle">\u5E73\u53F0\u9884\u8BBE</h3>

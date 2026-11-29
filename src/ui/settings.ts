@@ -127,7 +127,14 @@
             <div class="zg-page" data-page="api" hidden>
               <div class="zg-pagehead">
                 <h2>\u63A5\u53E3\u4E0E\u94FE\u8DEF</h2>
-                <p>\u8BC4\u5206\u53EA\u8D70\u591A\u6A21\u6001\u76F4\u8BC4\uFF1A\u628A\u4F5C\u7B54\u56FE\u76F4\u63A5\u4EA4\u7ED9\u89C6\u89C9\u6A21\u578B\uFF0C\u4E0D\u505A OCR \u4E2D\u8F6C\u3002</p>
+              </div>
+              <div class="zg-advice" role="note">
+                <span class="zg-advice-badge">\u5EFA\u8BAE</span>
+                <div>
+                  <strong>\u4F18\u5148\u4F7F\u7528 DeepSeek \u5B98\u65B9 API</strong>
+                  <p>\u524D\u7F00\u7F13\u5B58\u547D\u4E2D\u7387\u9AD8\uFF0C\u540C\u9898\u8FDE\u7EED\u6279\u6539\u66F4\u7701 token\uFF1B\u5B98\u65B9 deepseek-flash \u539F\u751F\u652F\u6301\u56FE\u7247\u8F93\u5165\u3002</p>
+                  <p class="zg-advice-time">\u5DE5\u4F5C\u65E5\u9AD8\u5CF0\uFF1A\u5317\u4EAC\u65F6\u95F4 09:00\u201312:00\u300114:00\u201318:00\uFF1B\u5176\u4F59\u65F6\u6BB5\u3001\u5468\u672B\u4E0E\u6CD5\u5B9A\u8282\u5047\u65E5\u4E3A\u8C37\u65F6\uFF0C\u4EF7\u683C\u7EA6\u4E3A\u9AD8\u5CF0\u7684 5 \u6298\u3002</p>
+                </div>
               </div>
               <section class="zg-section">
                 <h3 class="zg-grouptitle">\u5E73\u53F0\u9884\u8BBE</h3>

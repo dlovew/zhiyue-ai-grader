@@ -23,6 +23,24 @@
   // disableThinkingKey / jsonModeKey 为 null 表示不向该平台注入对应字段。
   var BUILTIN_PLATFORM_PRESETS = [
     {
+      id: "deepseek",
+      label: "DeepSeek 官方",
+      endpoint: "https://api.deepseek.com/chat/completions",
+      models: ["deepseek-flash", "deepseek-v4-pro"],
+      authHeader: "bearer",
+      // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
+      // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
+      thinkingFields: {
+        off: { reasoning_effort: "none" },
+        low: { reasoning_effort: "low" },
+        high: { reasoning_effort: "high" },
+        max: { reasoning_effort: "max" }
+      },
+      disableThinkingKey: "thinking",
+      jsonModeKey: "response_format",
+      stream: false
+    },
+    {
       id: "custom",
       label: "自定义（手动填写）",
       endpoint: "",
@@ -39,24 +57,6 @@
       models: ["hy4-flash-free"],
       authHeader: "bearer",
       disableThinkingKey: null,
-      jsonModeKey: "response_format",
-      stream: false
-    },
-    {
-      id: "deepseek",
-      label: "DeepSeek",
-      endpoint: "https://api.deepseek.com/chat/completions",
-      models: ["deepseek-flash", "deepseek-v4-pro"],
-      authHeader: "bearer",
-      // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
-      // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
-      thinkingFields: {
-        off: { reasoning_effort: "none" },
-        low: { reasoning_effort: "low" },
-        high: { reasoning_effort: "high" },
-        max: { reasoning_effort: "max" }
-      },
-      disableThinkingKey: "thinking",
       jsonModeKey: "response_format",
       stream: false
     },
@@ -150,20 +150,6 @@
       models: ["doubao-seed-2-1-lite-260915", "doubao-seed-2-1-turbo-260628"],
       authHeader: "bearer",
       thinkingFields: { off: { thinking: { type: "disabled" } } },
-      disableThinkingKey: "thinking",
-      jsonModeKey: "response_format",
-      stream: false
-    },
-    {
-      id: "qiniu",
-      label: "七牛云 AI（Qiniu）",
-      endpoint: "https://api.qnaigc.com/v1/chat/completions",
-      models: ["deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v3.2-251201"],
-      authHeader: "bearer",
-      // 七牛文档：DeepSeek / Claude 用 thinking.type 开关，Qwen 系用 enable_thinking。
-      // Conatus 是融合模型，底层路由不固定；DeepSeek/Conatus 同时带上 reasoning_effort=none
-      // 做双保险，能覆盖更多底层模型的关闭口径（仍不保证强制思考的路由）。
-      thinkingFields: { off: { thinking: { type: "disabled" }, reasoning_effort: "none" } },
       disableThinkingKey: "thinking",
       jsonModeKey: "response_format",
       stream: false
@@ -360,23 +346,6 @@
   // 已下线的内置平台：预设条目已删除，这里只保留鉴权方式，避免历史配置静默退回 bearer 而失效。
   var LEGACY_PLATFORM_AUTH = { "azure-openai": "api-key" };
 
-  // 七牛云网关（国内 api.qnaigc.com / 海外 api.modelink.ai）下不同模型关闭思考的字段不同：
-  // DeepSeek / Claude 用 thinking.type，Qwen 系用 enable_thinking。用户常把七牛地址填在
-  // 「自定义」里，所以按域名兜底，不要求先切换平台预设。
-  function qiniuThinkingCompat(endpoint, model) {
-    if (!/\/\/(?:api\.qnaigc\.com|api\.modelink\.ai)\//i.test(String(endpoint || ""))) return null;
-    const name = String(model || "");
-    if (/qwen/i.test(name)) {
-      return { disableThinkingKey: "enable_thinking", thinkingValues: {}, thinkingFields: { off: { enable_thinking: false } } };
-    }
-    // DeepSeek / Conatus：thinking.type 为主，reasoning_effort=none 兜底；
-    // Claude 等其他模型只发 thinking.type，避免把不认识的字段塞给上游。
-    const off = /deepseek|conatus/i.test(name)
-      ? { thinking: { type: "disabled" }, reasoning_effort: "none" }
-      : { thinking: { type: "disabled" } };
-    return { disableThinkingKey: "thinking", thinkingValues: {}, thinkingFields: { off } };
-  }
-
   // 把平台预设与服务上的手动覆盖合并成统一的请求档案。
   // 显式字段（service.endpoint / service.model）优先，预设只在其为空时提供建议值。
   function resolveProfile(service) {
@@ -386,11 +355,9 @@
     const legacyAuth = LEGACY_PLATFORM_AUTH[String(src.platform || "")];
     const authHeader = ["bearer", "api-key", "none"].includes(compat.authHeader) ? compat.authHeader : (legacyAuth || preset.authHeader || "bearer");
     const endpoint = normalizeEndpoint(String(src.endpoint || preset.endpoint || ""));
-    // 用户也可能用「自定义」手填火山 / 七牛地址；按域名兜底，套用对应平台的思考字段。
+    // 用户也可能用「自定义」手填火山地址；按域名兜底，按火山预设处理思考字段。
     const volcEndpoint = /\/\/ark\.[^/]*\.volces\.com\//i.test(endpoint);
     const behaviorPreset = volcEndpoint ? (getPlatformPreset("volcengine-chat") || preset) : preset;
-    const qiniuCompat = qiniuThinkingCompat(endpoint, src.model);
-    const thinkingPreset = qiniuCompat ? { ...behaviorPreset, ...qiniuCompat } : behaviorPreset;
     return {
       id: preset.id || "custom",
       label: preset.label || "自定义",
@@ -403,9 +370,9 @@
       apiKey: String(src.apiKey || ""),
       authHeader,
       authHeaderName: authHeader === "api-key" ? "api-key" : "Authorization",
-      disableThinkingKey: Object.prototype.hasOwnProperty.call(compat, "disableThinkingKey") ? compat.disableThinkingKey : (thinkingPreset.disableThinkingKey ?? null),
-      thinkingValues: Object.prototype.hasOwnProperty.call(compat, "thinkingValues") ? normalizeThinkingValues(compat.thinkingValues) : normalizeThinkingValues(thinkingPreset.thinkingValues),
-      thinkingFields: Object.prototype.hasOwnProperty.call(compat, "thinkingFields") ? normalizeThinkingValues(compat.thinkingFields) : normalizeThinkingValues(thinkingPreset.thinkingFields),
+      disableThinkingKey: Object.prototype.hasOwnProperty.call(compat, "disableThinkingKey") ? compat.disableThinkingKey : (behaviorPreset.disableThinkingKey ?? null),
+      thinkingValues: Object.prototype.hasOwnProperty.call(compat, "thinkingValues") ? normalizeThinkingValues(compat.thinkingValues) : normalizeThinkingValues(behaviorPreset.thinkingValues),
+      thinkingFields: Object.prototype.hasOwnProperty.call(compat, "thinkingFields") ? normalizeThinkingValues(compat.thinkingFields) : normalizeThinkingValues(behaviorPreset.thinkingFields),
       jsonModeKey: Object.prototype.hasOwnProperty.call(compat, "jsonModeKey")
         ? compat.jsonModeKey
         : (Object.prototype.hasOwnProperty.call(behaviorPreset, "jsonModeKey") ? behaviorPreset.jsonModeKey : "response_format"),
