@@ -31,6 +31,7 @@
       this.callbacks = callbacks;
       this.toastTimer = 0;
       this.cacheMiss = null;
+      this.updateUrl = "";
       this.host = document.createElement("div");
       this.host.className = "zygr-host";
       this.shadow = this.host.attachShadow({ mode: "open" });
@@ -56,6 +57,7 @@
             <div class="zp-titleline">
               <strong>\u667A\u9605\u6279\u6539\u52A9\u624B</strong>
               <span class="zp-ver" id="zygr-version" title="\u5F53\u524D\u811A\u672C\u7248\u672C">v--</span>
+              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u65B0\u7248\u672C" hidden></button>
             </div>
             <span class="zp-sub" id="zygr-subtitle">\u7B49\u5F85\u8BFB\u53D6\u9898\u76EE</span>
           </div>
@@ -116,6 +118,7 @@
             <span>\u63D0\u4EA4\u514D\u786E\u8BA4</span>
           </label>
           <span class="zp-tools">
+            <button class="zp-quiet" data-act="update" id="zygr-update" hidden>\u65B0\u7248\u672C</button>
             <button class="zp-quiet" data-act="history">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
               \u5386\u53F2
@@ -202,6 +205,8 @@
           this.callbacks.onHistory();
         } else if (action === "settings") {
           this.callbacks.onSettings();
+        } else if (action === "update") {
+          if (this.updateUrl) window.open(this.updateUrl, "_blank");
         } else if (action === "cache-help") {
           this.showCacheHelp();
         } else if (action === "cache-help-close") {
@@ -272,6 +277,21 @@
       const chip = this.q("#zygr-cache");
       chip.textContent = label;
       chip.className = `zp-chip${kind === "ok" ? " ok" : kind === "warn" ? " warn" : kind === "new" ? " new" : ""}`;
+    }
+    setUpdate(version, url) {
+      const button = this.shadow.querySelector("#zygr-update");
+      const badge = this.shadow.querySelector("#zygr-update-badge");
+      this.updateUrl = String(url || "");
+      if (button) {
+        button.hidden = !version;
+        button.textContent = version ? `\u65B0\u7248\u672C ${version}` : "";
+        button.title = version ? `\u524D\u5F80\u4E0B\u8F7D ${version}` : "";
+      }
+      if (badge) {
+        badge.hidden = !version;
+        badge.textContent = version ? `\u2192 v${version}` : "";
+        badge.title = version ? `\u6709\u65B0\u7248\u672C v${version}` : "";
+      }
     }
     setBusy(busy, label = "\u5904\u7406\u4E2D") {
       this.shadow.querySelectorAll('.zp-foot .zp-btn:not([data-act="continuous"]), .zp-quiet, [data-output-mode]').forEach((button) => {

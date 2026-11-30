@@ -32,10 +32,10 @@ function loadModules(queue = []) {
     }
   };
   context.globalThis = context;
-  const files = ['src/infra/storage.ts', 'src/config.ts', 'src/core/cache.ts', 'src/infra/platforms.ts', 'src/infra/api.ts', 'src/infra/rate-limit.ts', 'src/core/prompt.ts', 'src/core/parse.ts', 'src/core/pipeline.ts'];
+  const files = ['src/infra/storage.ts', 'src/config.ts', 'src/core/cache.ts', 'src/infra/platforms.ts', 'src/infra/api.ts', 'src/core/ota.ts', 'src/infra/rate-limit.ts', 'src/core/prompt.ts', 'src/core/parse.ts', 'src/core/pipeline.ts'];
   const code = files.map((rel) => readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n')).join('\n');
   vm.createContext(context);
-  vm.runInContext(`${code}\n;globalThis.__exposed = { normalizeEndpoint, modelsEndpoint, fetchModels, detectReasoning, probeThinking, resolveProfile, createApiError, parseProviderError, statusHint, isRetryableError, chatCompletion, normalizeThinkingMode, thinkingControl, listPlatformPresets, getPlatformPreset, getPlatformKey, setPlatformKey, syncKeysFromConfig, getPlatformModel, setPlatformModel, syncModelsFromConfig, getPlatformThinkingMode, setPlatformThinkingMode, syncThinkingModesFromConfig, loadPlatformThinkingModes, savePlatformThinkingModes, parseConfigBackup, DEFAULT_CONFIG, getPlatformThinkingLevels, thinkingLevelLabel, clampThinkingLevel, THINKING_LEVEL_LABELS, isForcedThinkingModel, markForcedThinking, loadForcedThinking, runGrade, RateLimiter };`, context);
+  vm.runInContext(`${code}\n;globalThis.__exposed = { normalizeEndpoint, modelsEndpoint, fetchModels, fetchBalance, parseVersion, compareVersions, normalizeUpdateSource, shouldCheckUpdate, checkForUpdate, parseUpdateResponse, updateIsVisible, detectReasoning, probeThinking, resolveProfile, createApiError, parseProviderError, statusHint, isRetryableError, chatCompletion, normalizeThinkingMode, thinkingControl, listPlatformPresets, getPlatformPreset, getPlatformKey, setPlatformKey, syncKeysFromConfig, getPlatformModel, setPlatformModel, syncModelsFromConfig, getPlatformThinkingMode, setPlatformThinkingMode, syncThinkingModesFromConfig, loadPlatformThinkingModes, savePlatformThinkingModes, parseConfigBackup, DEFAULT_CONFIG, getPlatformThinkingLevels, thinkingLevelLabel, clampThinkingLevel, THINKING_LEVEL_LABELS, isForcedThinkingModel, markForcedThinking, loadForcedThinking, runGrade, RateLimiter };`, context);
   return { api: context.__exposed, calls, store };
 }
 
@@ -163,6 +163,14 @@ test('面板操作区保持紧凑自适应', () => {
   assert.match(built, /@media \(max-width: 520px\)/);
 });
 
+test('设置面板长输入框使用独占行与加宽模型输入', () => {
+  const built = readFileSync(join(root, 'dist', '智阅批改助手.user.js'), 'utf8');
+  assert.match(built, /\.zg-row\.wide-input \{ flex-wrap: wrap/);
+  assert.match(built, /\.zg-input\.model-input \{ flex: 1 1 260px/);
+  assert.match(built, /class="zg-row wide-input"/);
+  assert.match(built, /class="zg-input model-input"/);
+});
+
 test('手动提交的一次提交勾选框已接入确认跳过逻辑', () => {
   const built = readFileSync(join(root, 'dist', '智阅批改助手.user.js'), 'utf8');
   assert.match(built, /data-opt="skip-submit-confirm"/);
@@ -231,11 +239,86 @@ test('版本号只有 version.json 一个来源', () => {
   assert.equal(banner[1], VERSION);
   assert.match(built, new RegExp(`var ZYGR_VERSION = ${JSON.stringify(VERSION)};`));
   assert.match(built, /id="zygr-version"/);
+  assert.match(built, /id="zygr-update-badge"/);
   const panel = readSource('src/ui/panel.ts');
   assert.match(panel, /typeof ZYGR_VERSION === "string"/);
   const readme = readSource('README.md');
   assert.match(readme, new RegExp(`- 版本：\`${VERSION.replace(/\./g, '\\.')}\``));
   assert.match(readme, new RegExp(`面板标题右侧.*v${VERSION.replace(/\./g, '\\.')}`));
+});
+
+test('OTA 版本比较兼容 v 前缀与位数差异', () => {
+  const { api } = loadModules();
+  assert.equal(api.compareVersions('v1.3.9', '1.3.8'), 1);
+  assert.equal(api.compareVersions('1.4', '1.3.9'), 1);
+  assert.equal(api.compareVersions('1.3.8', 'v1.3.8'), 0);
+  assert.equal(api.compareVersions('1.2.9', '1.3.0'), -1);
+});
+
+test('OTA 更新源支持 GitHub Release 页面地址与检查间隔', () => {
+  const { api } = loadModules();
+  assert.equal(
+    api.normalizeUpdateSource('https://github.com/dlovew/zhiyue-ai-grader/releases/latest'),
+    'https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json'
+  );
+  assert.equal(api.normalizeUpdateSource(''), 'https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json');
+  const cfg = { ota: { enabled: true, checkIntervalHours: 24, lastCheckAt: 0 } };
+  assert.equal(api.shouldCheckUpdate(cfg, 25 * 3600e3), true);
+  cfg.ota.lastCheckAt = 24 * 3600e3;
+  assert.equal(api.shouldCheckUpdate(cfg, 25 * 3600e3), false);
+});
+
+test('OTA 从 raw version.json 派生带版本号的 Release 与下载地址', async () => {
+  const source = 'https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json';
+  const { api, calls } = loadModules([{ status: 200, responseText: JSON.stringify({ version: '1.4.0' }) }]);
+  const result = await api.checkForUpdate(source, '1.3.9');
+  assert.equal(calls[0].url, source);
+  assert.equal(result.available, true);
+  assert.equal(result.latestVersion, '1.4.0');
+  assert.equal(result.releaseUrl, 'https://github.com/dlovew/zhiyue-ai-grader/releases/tag/v1.4.0');
+  assert.equal(result.downloadUrl, 'https://github.com/dlovew/zhiyue-ai-grader/releases/download/v1.4.0/zhiyue-grader-1.4.0.user.js');
+});
+
+test('OTA 遇到 GitHub API 限流时给出可操作提示', async () => {
+  const { api } = loadModules([{
+    status: 403,
+    responseText: JSON.stringify({ message: 'API rate limit exceeded for 13.250.46.111.' })
+  }]);
+  await assert.rejects(
+    () => api.checkForUpdate('https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest', '1.3.9'),
+    /GitHub API 限流，请在设置里把更新源改为 raw version\.json 地址/
+  );
+});
+
+test('OTA 按 GitHub Release 解析最新版本与下载地址', async () => {
+  const downloadUrl = 'https://github.com/dlovew/zhiyue-ai-grader/releases/download/v1.3.9/zhiyue-grader-1.3.9.user.js';
+  const { api, calls } = loadModules([{
+    status: 200,
+    responseText: JSON.stringify({
+      tag_name: 'v1.3.9',
+      html_url: 'https://github.com/dlovew/zhiyue-ai-grader/releases/tag/v1.3.9',
+      assets: [{ name: 'zhiyue-grader-1.3.9.user.js', browser_download_url: downloadUrl }]
+    })
+  }]);
+  const result = await api.checkForUpdate('https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest', '1.3.8');
+  assert.equal(calls[0].url, 'https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest');
+  assert.equal(result.available, true);
+  assert.equal(result.latestVersion, '1.3.9');
+  assert.equal(result.downloadUrl, downloadUrl);
+  assert.equal(api.updateIsVisible(result, ''), true);
+  assert.equal(api.updateIsVisible(result, '1.3.9'), false);
+});
+
+test('OTA 支持 .user.js 直链从脚本头读取 @version', async () => {
+  const source = 'https://example.com/zhiyue.user.js';
+  const { api } = loadModules([{
+    status: 200,
+    responseText: '// ==UserScript==\n// @version 1.4.0\n// ==/UserScript=='
+  }]);
+  const result = await api.checkForUpdate(source, '1.3.8');
+  assert.equal(result.latestVersion, '1.4.0');
+  assert.equal(result.downloadUrl, source);
+  assert.equal(result.available, true);
 });
 
 function loadZhixue({ visibility = 'visible', imageSrc = 'https://img.example/a.png', imageReady = true } = {}) {
@@ -582,6 +665,32 @@ test('获取模型列表解析 data 数组中的模型 ID', async () => {
   const models = await api.fetchModels({ platform: 'custom', endpoint: 'https://example.com/v1/chat/completions', apiKey: 'k' });
   assert.equal(models.length, 2);
   assert.equal(Array.from(models).join(','), 'model-a,model-b');
+});
+
+test('DeepSeek 官方余额接口按官方字段解析赠金与充值', async () => {
+  const { api, calls } = loadModules([{
+    status: 200,
+    responseText: JSON.stringify({
+      is_available: true,
+      balance_infos: [{ currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }]
+    })
+  }]);
+  const result = await api.fetchBalance({ platform: 'deepseek', endpoint: 'https://api.deepseek.com/chat/completions', apiKey: 'k' });
+  assert.equal(calls[0].url, 'https://api.deepseek.com/user/balance');
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].headers.Authorization, 'Bearer k');
+  assert.equal(result.available, true);
+  assert.match(result.text, /¥110\.00/);
+  assert.match(result.text, /赠金 ¥10\.00/);
+  assert.match(result.text, /充值 ¥100\.00/);
+});
+
+test('非 DeepSeek 平台查询余额给出不支持提示', async () => {
+  const { api } = loadModules();
+  await assert.rejects(
+    () => api.fetchBalance({ platform: 'siliconflow', endpoint: 'https://api.siliconflow.cn/v1/chat/completions', apiKey: 'k' }),
+    /该平台暂不支持 API 余额查询/
+  );
 });
 
 test('平台不支持在线列表时只提示手动填写，不回退预设模型', async () => {
@@ -1004,6 +1113,17 @@ test('旧配置里遗留的裁切/重排开关在加载时被丢弃', () => {
   // 其他字段保持默认，不受旧配置影响
   assert.equal(config.image.maxEdge, 1600);
   assert.equal(config.pipeline.thinkingMode, 'off');
+});
+
+test('旧配置里的 GitHub API 更新源自动迁移到 raw version.json', () => {
+  const { core, store } = loadCore();
+  store.set('zygr.config.v1', JSON.stringify({
+    version: 1,
+    ota: { source: 'https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest', enabled: false }
+  }));
+  const config = core.loadConfig();
+  assert.equal(config.ota.source, 'https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json');
+  assert.equal(config.ota.enabled, false);
 });
 
 test('输出档位越详细，要求写的理由越多', () => {

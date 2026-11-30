@@ -107,6 +107,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 .zp-titleline { display: flex; align-items: center; gap: 6px; }
 .zp-titleline strong { font-size: 13.5px; font-weight: 600; letter-spacing: .1px; }
 .zp-ver { padding: 1px 6px; border-radius: 999px; background: var(--z-fill); color: var(--z-ink3); font-size: 9.5px; font-weight: 500; }
+.zp-ver-update { padding: 1px 6px; border: 0; border-radius: 999px; background: #fff3d6; color: #9a6700; font-size: 9.5px; font-weight: 600; cursor: pointer; }
+.zp-ver-update:hover { background: #ffe4a3; }
 .zp-sub { display: block; max-width: 236px; margin-top: 1px; font-size: 11px; color: var(--z-ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zp-header-actions { display: flex; flex: none; gap: 2px; margin-left: auto; }
 .zp-iconbtn { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--z-ink2); transition: background .18s, color .18s; }
@@ -343,6 +345,10 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 }
 .zg-input::placeholder, .zg-field textarea::placeholder { color: var(--z-ink3); }
 .zg-num { width: 88px; flex: none; text-align: right; }
+.zg-input.model-input { flex: 1 1 260px; min-width: 220px; max-width: 420px; }
+.zg-row.wide-input { flex-wrap: wrap; }
+.zg-row.wide-input .zg-rowmain { flex: 1 1 100%; }
+.zg-row.wide-input .zg-input { width: 100%; max-width: none; flex: 1 1 100%; }
 .zg-inputwrap { position: relative; flex: 1; min-width: 0; max-width: 340px; }
 .zg-inputwrap .zg-input { padding-right: 50px; }
 .zg-inputwrap button { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); height: 24px; padding: 0 8px; border-radius: 6px; font-size: 10.5px; color: var(--z-ink2); }

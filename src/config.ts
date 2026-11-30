@@ -24,6 +24,14 @@
       detail: "high",
       autoBySubject: true
     },
+    ota: {
+      enabled: true,
+      // 默认读 raw version.json，避免 GitHub API 匿名限流；也支持 Release 页面或 .user.js 直链。
+      source: "https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json",
+      checkIntervalHours: 24,
+      lastCheckAt: 0,
+      skipVersion: ""
+    },
     historyLimit: 500,
     // 连续批阅份数上限：大型考试常有几千份，保留一个硬上限防止无人看管时无限跑。
     continuousLimit: 20,
@@ -70,6 +78,10 @@
     const oldPipeline = isRecord(raw.pipeline) ? raw.pipeline : {};
     if (Object.prototype.hasOwnProperty.call(oldPipeline, "disableThinking") && !Object.prototype.hasOwnProperty.call(oldPipeline, "thinkingMode")) {
       config.pipeline.thinkingMode = normalizeThinkingMode(oldPipeline.disableThinking);
+    }
+    // 1.3.9 早期版本默认用 GitHub API 查更新，匿名限流严重；自动迁移到 raw version.json。
+    if (String(config.ota.source).trim() === "https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest") {
+      config.ota.source = DEFAULT_CONFIG.ota.source;
     }
     return config;
   }

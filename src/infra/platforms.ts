@@ -28,6 +28,8 @@
       endpoint: "https://api.deepseek.com/chat/completions",
       models: ["deepseek-flash", "deepseek-v4-pro"],
       authHeader: "bearer",
+      // DeepSeek 官方账户余额接口：GET /user/balance，Bearer 鉴权。
+      balanceUrl: "https://api.deepseek.com/user/balance",
       // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
       // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
       thinkingFields: {
@@ -366,6 +368,10 @@
       models: Array.isArray(behaviorPreset.models) ? behaviorPreset.models : [],
       // 个别平台的模型列表接口与推理接口不同域，预设可单独指定。
       modelsUrl: String(behaviorPreset.modelsEndpoint || "").trim(),
+      // 余额查询端点目前只有 DeepSeek 官方预设提供；自定义 compat 可覆盖。
+      balanceUrl: Object.prototype.hasOwnProperty.call(compat, "balanceUrl")
+        ? String(compat.balanceUrl || "").trim()
+        : String(behaviorPreset.balanceUrl || "").trim(),
       thinkingLevels: getPlatformThinkingLevels(behaviorPreset.id),
       apiKey: String(src.apiKey || ""),
       authHeader,

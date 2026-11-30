@@ -23,6 +23,7 @@ export const MODULES = [
   'src/core/export.ts',
   'src/infra/platforms.ts',
   'src/infra/api.ts',
+  'src/core/ota.ts',
   'src/infra/image.ts',
   'src/core/prompt.ts',
   'src/core/rubric-generator.ts',

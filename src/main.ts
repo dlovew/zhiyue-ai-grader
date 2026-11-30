@@ -123,6 +123,8 @@
       },
       onTest: (draft) => testService(draft),
       onFetchModels: (draft) => fetchModels(draft.pipeline.vlm),
+      onFetchBalance: (draft) => fetchBalance(draft.pipeline.vlm),
+      onCheckUpdate: (draft) => runUpdateCheck(true, true, draft),
       onGenerateRubric: (draft, payload) => {
         const service = draft.pipeline.vlm;
         service.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
@@ -217,12 +219,34 @@
     if (validateConfig(config).length > 0) {
       panel.setSubtitle("\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u5B8C\u6210\u914D\u7F6E");
     }
+    void runUpdateCheck(false);
     async function testService(draft) {
       const serviceLimiter = buildLimiter(draft);
       draft.pipeline.vlm.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
       const service = draft.pipeline.vlm;
       if (!service.endpoint.trim() || !service.model.trim()) return false;
       return testConnection(service, serviceLimiter);
+    }
+    async function runUpdateCheck(force = false, fromSettings = false, draft = null) {
+      const active = draft || config;
+      if (!force && !shouldCheckUpdate(active)) return null;
+      if (!draft) {
+        active.ota.lastCheckAt = Date.now();
+        saveConfig(active);
+      }
+      try {
+        const result = await checkForUpdate(active.ota.source, ZYGR_VERSION);
+        const visible = updateIsVisible(result, active.ota.skipVersion);
+        if (visible) {
+          panel.setUpdate(result.latestVersion, result.downloadUrl || result.releaseUrl);
+          panel.toast(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}\uFF0C\u53EF\u70B9\u51FB\u9762\u677F\u300C\u65B0\u7248\u672C\u300D\u4E0B\u8F7D`);
+        }
+        settingsPanel?.setUpdateResult(visible ? result : { ...result, available: false });
+        return result;
+      } catch (error) {
+        if (fromSettings) throw error;
+        return null;
+      }
     }
     // 首次用某个模型批改前先做一次读图校验。文本模型在这一步就会被挡住，
     // 既不会写出一条 0 分历史，也不会让连续批阅一路批下去。

@@ -337,6 +337,49 @@
     return ids;
   }
 
+  var BALANCE_UNSUPPORTED_MESSAGE = "\u8BE5\u5E73\u53F0\u6682\u4E0D\u652F\u6301 API \u4F59\u989D\u67E5\u8BE2\uFF0C\u8BF7\u524D\u5F80\u63A7\u5236\u53F0\u67E5\u770B";
+
+  function formatBalanceAmount(value) {
+    const amount = Number(value);
+    return Number.isFinite(amount) ? amount.toFixed(2) : String(value ?? "");
+  }
+
+  // DeepSeek 官方账户余额：GET /user/balance，返回 is_available 与 balance_infos。
+  function parseDeepSeekBalance(body) {
+    const infos = Array.isArray(body?.balance_infos) ? body.balance_infos : [];
+    const mark = (currency) => String(currency).toUpperCase() === "USD" ? "$" : "\u00A5";
+    const parts = infos.map((info) => {
+      const symbol = mark(info?.currency);
+      const total = `${symbol}${formatBalanceAmount(info?.total_balance)}`;
+      const granted = Number(info?.granted_balance) > 0 ? `\u8D60\u91D1 ${symbol}${formatBalanceAmount(info.granted_balance)}` : "";
+      const topped = Number(info?.topped_up_balance) > 0 ? `\u5145\u503C ${symbol}${formatBalanceAmount(info.topped_up_balance)}` : "";
+      const detail = [granted, topped].filter(Boolean).join(" / ");
+      return `${total}${detail ? `\uFF08${detail}\uFF09` : ""}`;
+    });
+    const available = body?.is_available !== false;
+    const prefix = available ? "" : `\u8D26\u6237\u4F59\u989D\u4E0D\u8DB3\uFF0C\u65E0\u6CD5\u8C03\u7528 API | `;
+    return {
+      available,
+      text: prefix + (parts.length ? parts.join(" / ") : "\u8D26\u6237\u53EF\u7528"),
+      raw: body
+    };
+  }
+
+  async function fetchBalance(service, timeoutMs = 15e3) {
+    const profile = resolveProfile(service);
+    if (profile.id !== "deepseek" || !profile.balanceUrl) throw new Error(BALANCE_UNSUPPORTED_MESSAGE);
+    if (!profile.apiKey) throw new Error("\u8BF7\u5148\u586B\u5199 API Key");
+    const headers = {};
+    if (profile.authHeader === "api-key") headers["api-key"] = profile.apiKey;
+    else headers.Authorization = `Bearer ${profile.apiKey}`;
+    const response = await gmRequest({ method: "GET", url: profile.balanceUrl, headers, timeout: timeoutMs });
+    const body = parseJsonResponse(response.responseText);
+    if (!body || typeof body !== "object" || (!("is_available" in body) && !Array.isArray(body.balance_infos))) {
+      throw new Error(parseProviderError(response.responseText) || "\u4F59\u989D\u67E5\u8BE2\u5931\u8D25");
+    }
+    return parseDeepSeekBalance(body);
+  }
+
   // 检查响应体中是否携带推理/思考内容：字段本身或 reasoning_tokens 计数。
   function detectReasoning(body) {
     const fields = [];

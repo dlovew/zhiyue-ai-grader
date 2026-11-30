@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
-// @version      1.3.8
+// @version      1.3.10
 // @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
@@ -18,7 +18,7 @@
 // ==/UserScript==
 "use strict";
 (() => {
-var ZYGR_VERSION = "1.3.8";
+var ZYGR_VERSION = "1.3.10";
   // src/adapters/zhixue.ts
   var SELECTORS = {
     answerImage: 'div[name="topicImg"] img',
@@ -1047,6 +1047,14 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
       detail: "high",
       autoBySubject: true
     },
+    ota: {
+      enabled: true,
+      // 默认读 raw version.json，避免 GitHub API 匿名限流；也支持 Release 页面或 .user.js 直链。
+      source: "https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json",
+      checkIntervalHours: 24,
+      lastCheckAt: 0,
+      skipVersion: ""
+    },
     historyLimit: 500,
     // 连续批阅份数上限：大型考试常有几千份，保留一个硬上限防止无人看管时无限跑。
     continuousLimit: 20,
@@ -1093,6 +1101,10 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     const oldPipeline = isRecord(raw.pipeline) ? raw.pipeline : {};
     if (Object.prototype.hasOwnProperty.call(oldPipeline, "disableThinking") && !Object.prototype.hasOwnProperty.call(oldPipeline, "thinkingMode")) {
       config.pipeline.thinkingMode = normalizeThinkingMode(oldPipeline.disableThinking);
+    }
+    // 1.3.9 早期版本默认用 GitHub API 查更新，匿名限流严重；自动迁移到 raw version.json。
+    if (String(config.ota.source).trim() === "https://api.github.com/repos/dlovew/zhiyue-ai-grader/releases/latest") {
+      config.ota.source = DEFAULT_CONFIG.ota.source;
     }
     return config;
   }
@@ -1771,6 +1783,8 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       endpoint: "https://api.deepseek.com/chat/completions",
       models: ["deepseek-flash", "deepseek-v4-pro"],
       authHeader: "bearer",
+      // DeepSeek 官方账户余额接口：GET /user/balance，Bearer 鉴权。
+      balanceUrl: "https://api.deepseek.com/user/balance",
       // 官方文档（2026）：thinking.type 控制开关，reasoning_effort 取 none|low|high|max，
       // 省略即"模型默认"（默认开启思考）；minimal→low、medium/xhigh→high。
       thinkingFields: {
@@ -2109,6 +2123,10 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       models: Array.isArray(behaviorPreset.models) ? behaviorPreset.models : [],
       // 个别平台的模型列表接口与推理接口不同域，预设可单独指定。
       modelsUrl: String(behaviorPreset.modelsEndpoint || "").trim(),
+      // 余额查询端点目前只有 DeepSeek 官方预设提供；自定义 compat 可覆盖。
+      balanceUrl: Object.prototype.hasOwnProperty.call(compat, "balanceUrl")
+        ? String(compat.balanceUrl || "").trim()
+        : String(behaviorPreset.balanceUrl || "").trim(),
       thinkingLevels: getPlatformThinkingLevels(behaviorPreset.id),
       apiKey: String(src.apiKey || ""),
       authHeader,
@@ -2461,6 +2479,49 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     return ids;
   }
 
+  var BALANCE_UNSUPPORTED_MESSAGE = "\u8BE5\u5E73\u53F0\u6682\u4E0D\u652F\u6301 API \u4F59\u989D\u67E5\u8BE2\uFF0C\u8BF7\u524D\u5F80\u63A7\u5236\u53F0\u67E5\u770B";
+
+  function formatBalanceAmount(value) {
+    const amount = Number(value);
+    return Number.isFinite(amount) ? amount.toFixed(2) : String(value ?? "");
+  }
+
+  // DeepSeek 官方账户余额：GET /user/balance，返回 is_available 与 balance_infos。
+  function parseDeepSeekBalance(body) {
+    const infos = Array.isArray(body?.balance_infos) ? body.balance_infos : [];
+    const mark = (currency) => String(currency).toUpperCase() === "USD" ? "$" : "\u00A5";
+    const parts = infos.map((info) => {
+      const symbol = mark(info?.currency);
+      const total = `${symbol}${formatBalanceAmount(info?.total_balance)}`;
+      const granted = Number(info?.granted_balance) > 0 ? `\u8D60\u91D1 ${symbol}${formatBalanceAmount(info.granted_balance)}` : "";
+      const topped = Number(info?.topped_up_balance) > 0 ? `\u5145\u503C ${symbol}${formatBalanceAmount(info.topped_up_balance)}` : "";
+      const detail = [granted, topped].filter(Boolean).join(" / ");
+      return `${total}${detail ? `\uFF08${detail}\uFF09` : ""}`;
+    });
+    const available = body?.is_available !== false;
+    const prefix = available ? "" : `\u8D26\u6237\u4F59\u989D\u4E0D\u8DB3\uFF0C\u65E0\u6CD5\u8C03\u7528 API | `;
+    return {
+      available,
+      text: prefix + (parts.length ? parts.join(" / ") : "\u8D26\u6237\u53EF\u7528"),
+      raw: body
+    };
+  }
+
+  async function fetchBalance(service, timeoutMs = 15e3) {
+    const profile = resolveProfile(service);
+    if (profile.id !== "deepseek" || !profile.balanceUrl) throw new Error(BALANCE_UNSUPPORTED_MESSAGE);
+    if (!profile.apiKey) throw new Error("\u8BF7\u5148\u586B\u5199 API Key");
+    const headers = {};
+    if (profile.authHeader === "api-key") headers["api-key"] = profile.apiKey;
+    else headers.Authorization = `Bearer ${profile.apiKey}`;
+    const response = await gmRequest({ method: "GET", url: profile.balanceUrl, headers, timeout: timeoutMs });
+    const body = parseJsonResponse(response.responseText);
+    if (!body || typeof body !== "object" || (!("is_available" in body) && !Array.isArray(body.balance_infos))) {
+      throw new Error(parseProviderError(response.responseText) || "\u4F59\u989D\u67E5\u8BE2\u5931\u8D25");
+    }
+    return parseDeepSeekBalance(body);
+  }
+
   // 检查响应体中是否携带推理/思考内容：字段本身或 reasoning_tokens 计数。
   function detectReasoning(body) {
     const fields = [];
@@ -2594,6 +2655,129 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     const result = await probeVision(service, rateLimiter);
     if (!result.ok) throw new Error(result.verdict);
     return true;
+  }
+  // src/core/ota.ts
+  // 默认走 raw.githubusercontent.com 上的 version.json：不受 GitHub API 匿名限流影响。
+  var DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json";
+  var GITHUB_RATE_LIMIT_MESSAGE = "GitHub API \u9650\u6D41\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u91CC\u628A\u66F4\u65B0\u6E90\u6539\u4E3A raw version.json \u5730\u5740";
+
+  function parseVersion(value) {
+    const text = String(value ?? "").trim().replace(/^v/i, "");
+    if (!text) return [0];
+    const parts = text.split(/[.\-+\s]/).map((part) => {
+      const match = String(part).match(/\d+/);
+      return match ? Number(match[0]) : 0;
+    });
+    return parts.length ? parts : [0];
+  }
+
+  function compareVersions(left, right) {
+    const a = parseVersion(left);
+    const b = parseVersion(right);
+    const size = Math.max(a.length, b.length);
+    for (let i = 0; i < size; i += 1) {
+      const av = a[i] || 0;
+      const bv = b[i] || 0;
+      if (av > bv) return 1;
+      if (av < bv) return -1;
+    }
+    return 0;
+  }
+
+  // GitHub Release 页面地址可直接填；自动换成 raw version.json，绕开 GitHub API 匿名限流。
+  function normalizeUpdateSource(raw) {
+    const source = String(raw || "").trim() || DEFAULT_UPDATE_SOURCE;
+    const latest = source.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/latest\/?$/i);
+    if (latest) return `https://raw.githubusercontent.com/${latest[1]}/${latest[2]}/main/version.json`;
+    const tagged = source.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/tag\/([^/]+)\/?$/i);
+    if (tagged) return `https://raw.githubusercontent.com/${tagged[1]}/${tagged[2]}/main/version.json`;
+    return source;
+  }
+
+  function shouldCheckUpdate(config, now = Date.now()) {
+    const ota = config?.ota || {};
+    if (ota.enabled === false) return false;
+    const hours = Math.max(1, Number(ota.checkIntervalHours) || 24);
+    return now - (Number(ota.lastCheckAt) || 0) >= hours * 3600e3;
+  }
+
+  function pickReleaseAsset(release) {
+    const assets = Array.isArray(release?.assets) ? release.assets : [];
+    const script = assets.find((asset) => /\.user\.js$/i.test(String(asset?.name || asset?.browser_download_url || "")));
+    return String(script?.browser_download_url || release?.html_url || "");
+  }
+
+  // raw version.json 只有版本号，按本仓库 Release 资产命名规则补出页面与下载地址。
+  function deriveReleaseLinks(requestUrl, version) {
+    const match = String(requestUrl || "").match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\//i);
+    const plain = String(version || "").replace(/^v/i, "");
+    if (!match || !plain) return { releaseUrl: "", downloadUrl: "" };
+    const owner = match[1];
+    const repo = match[2];
+    return {
+      releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/v${plain}`,
+      downloadUrl: `https://github.com/${owner}/${repo}/releases/download/v${plain}/zhiyue-grader-${plain}.user.js`
+    };
+  }
+
+  function parseUpdateResponse(text, requestUrl) {
+    const raw = String(text || "").trim();
+    if (!raw) throw new Error("\u6CA1\u6709\u627E\u5230\u53EF\u7528\u66F4\u65B0\u4FE1\u606F");
+    let data = null;
+    try { data = JSON.parse(raw); } catch { data = null; }
+    if (data && typeof data === "object") {
+      const version = String(data.tag_name || data.version || data.latest_version || "").trim();
+      if (!version) throw new Error("\u6CA1\u6709\u627E\u5230\u53EF\u7528\u66F4\u65B0\u4FE1\u606F");
+      const plain = version.replace(/^v/i, "");
+      const derived = deriveReleaseLinks(requestUrl, plain);
+      return {
+        latestVersion: plain,
+        releaseUrl: String(data.html_url || data.url || derived.releaseUrl || requestUrl || ""),
+        downloadUrl: String(data.download_url || pickReleaseAsset(data) || derived.downloadUrl || data.html_url || ""),
+        notes: String(data.body || data.notes || "")
+      };
+    }
+    // 也接受直接指向 .user.js 的源：从脚本头解析 @version，下载地址就是源地址。
+    const match = raw.match(/\/\/\s*@version\s+(\S+)/i);
+    if (!match) throw new Error("\u6CA1\u6709\u627E\u5230\u53EF\u7528\u66F4\u65B0\u4FE1\u606F");
+    return {
+      latestVersion: match[1].trim().replace(/^v/i, ""),
+      releaseUrl: requestUrl,
+      downloadUrl: requestUrl,
+      notes: ""
+    };
+  }
+
+  async function checkForUpdate(source, currentVersion, timeoutMs = 15e3) {
+    const url = normalizeUpdateSource(source);
+    let response;
+    try {
+      response = await gmRequest({
+        method: "GET",
+        url,
+        headers: { Accept: "application/vnd.github+json, text/plain;q=0.9, */*;q=0.8" },
+        timeout: timeoutMs
+      });
+    } catch (error) {
+      if (/rate limit exceeded/i.test(String(error?.message || ""))) throw new Error(GITHUB_RATE_LIMIT_MESSAGE);
+      throw error;
+    }
+    const info = parseUpdateResponse(response.responseText, url);
+    const current = String(currentVersion || (typeof ZYGR_VERSION === "string" ? ZYGR_VERSION : "0.0.0"));
+    return {
+      available: compareVersions(info.latestVersion, current) > 0,
+      currentVersion: current,
+      latestVersion: info.latestVersion,
+      releaseUrl: info.releaseUrl,
+      downloadUrl: info.downloadUrl,
+      notes: info.notes,
+      source: url
+    };
+  }
+
+  function updateIsVisible(result, skipVersion) {
+    if (!result?.available) return false;
+    return compareVersions(result.latestVersion, skipVersion || "0.0.0") > 0;
   }
   // src/infra/image.ts
   function fallbackHash(text) {
@@ -3582,6 +3766,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 .zp-titleline { display: flex; align-items: center; gap: 6px; }
 .zp-titleline strong { font-size: 13.5px; font-weight: 600; letter-spacing: .1px; }
 .zp-ver { padding: 1px 6px; border-radius: 999px; background: var(--z-fill); color: var(--z-ink3); font-size: 9.5px; font-weight: 500; }
+.zp-ver-update { padding: 1px 6px; border: 0; border-radius: 999px; background: #fff3d6; color: #9a6700; font-size: 9.5px; font-weight: 600; cursor: pointer; }
+.zp-ver-update:hover { background: #ffe4a3; }
 .zp-sub { display: block; max-width: 236px; margin-top: 1px; font-size: 11px; color: var(--z-ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zp-header-actions { display: flex; flex: none; gap: 2px; margin-left: auto; }
 .zp-iconbtn { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--z-ink2); transition: background .18s, color .18s; }
@@ -3818,6 +4004,10 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 }
 .zg-input::placeholder, .zg-field textarea::placeholder { color: var(--z-ink3); }
 .zg-num { width: 88px; flex: none; text-align: right; }
+.zg-input.model-input { flex: 1 1 260px; min-width: 220px; max-width: 420px; }
+.zg-row.wide-input { flex-wrap: wrap; }
+.zg-row.wide-input .zg-rowmain { flex: 1 1 100%; }
+.zg-row.wide-input .zg-input { width: 100%; max-width: none; flex: 1 1 100%; }
 .zg-inputwrap { position: relative; flex: 1; min-width: 0; max-width: 340px; }
 .zg-inputwrap .zg-input { padding-right: 50px; }
 .zg-inputwrap button { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); height: 24px; padding: 0 8px; border-radius: 6px; font-size: 10.5px; color: var(--z-ink2); }
@@ -4027,6 +4217,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       this.callbacks = callbacks;
       this.toastTimer = 0;
       this.cacheMiss = null;
+      this.updateUrl = "";
       this.host = document.createElement("div");
       this.host.className = "zygr-host";
       this.shadow = this.host.attachShadow({ mode: "open" });
@@ -4052,6 +4243,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
             <div class="zp-titleline">
               <strong>\u667A\u9605\u6279\u6539\u52A9\u624B</strong>
               <span class="zp-ver" id="zygr-version" title="\u5F53\u524D\u811A\u672C\u7248\u672C">v--</span>
+              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u65B0\u7248\u672C" hidden></button>
             </div>
             <span class="zp-sub" id="zygr-subtitle">\u7B49\u5F85\u8BFB\u53D6\u9898\u76EE</span>
           </div>
@@ -4112,6 +4304,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
             <span>\u63D0\u4EA4\u514D\u786E\u8BA4</span>
           </label>
           <span class="zp-tools">
+            <button class="zp-quiet" data-act="update" id="zygr-update" hidden>\u65B0\u7248\u672C</button>
             <button class="zp-quiet" data-act="history">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
               \u5386\u53F2
@@ -4198,6 +4391,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           this.callbacks.onHistory();
         } else if (action === "settings") {
           this.callbacks.onSettings();
+        } else if (action === "update") {
+          if (this.updateUrl) window.open(this.updateUrl, "_blank");
         } else if (action === "cache-help") {
           this.showCacheHelp();
         } else if (action === "cache-help-close") {
@@ -4268,6 +4463,21 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       const chip = this.q("#zygr-cache");
       chip.textContent = label;
       chip.className = `zp-chip${kind === "ok" ? " ok" : kind === "warn" ? " warn" : kind === "new" ? " new" : ""}`;
+    }
+    setUpdate(version, url) {
+      const button = this.shadow.querySelector("#zygr-update");
+      const badge = this.shadow.querySelector("#zygr-update-badge");
+      this.updateUrl = String(url || "");
+      if (button) {
+        button.hidden = !version;
+        button.textContent = version ? `\u65B0\u7248\u672C ${version}` : "";
+        button.title = version ? `\u524D\u5F80\u4E0B\u8F7D ${version}` : "";
+      }
+      if (badge) {
+        badge.hidden = !version;
+        badge.textContent = version ? `\u2192 v${version}` : "";
+        badge.title = version ? `\u6709\u65B0\u7248\u672C v${version}` : "";
+      }
     }
     setBusy(busy, label = "\u5904\u7406\u4E2D") {
       this.shadow.querySelectorAll('.zp-foot .zp-btn:not([data-act="continuous"]), .zp-quiet, [data-output-mode]').forEach((button) => {
@@ -4862,6 +5072,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     constructor(callbacks) {
       this.callbacks = callbacks;
       this.toastTimer = 0;
+      this.updateUrl = "";
       this.config = {};
       this.rubricImages = [];
       this.host = document.createElement("div");
@@ -4997,7 +5208,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                   </div>
                   <div class="zg-row">
                     <div class="zg-rowmain"><span class="zg-rowlabel">\u6A21\u578B</span><span class="zg-rowdesc">\u5FC5\u987B\u652F\u6301\u56FE\u7247\u8F93\u5165</span></div>
-                    <input class="zg-input" data-field="pipeline.vlm.model" style="max-width:200px" aria-label="\u6A21\u578B\u540D\u79F0">
+                    <input class="zg-input model-input" data-field="pipeline.vlm.model" aria-label="\u6A21\u578B\u540D\u79F0">
                   </div>
                   <div class="zg-row" data-model-options hidden>
                     <div class="zg-rowmain"><span class="zg-rowlabel">\u6A21\u578B\u5217\u8868</span><span class="zg-rowdesc">\u9009\u62E9\u4E00\u4E2A\u586B\u5165\u4E0A\u65B9\u6A21\u578B</span></div>
@@ -5008,6 +5219,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                 <div class="zg-inline" style="margin-top:8px">
                   <button class="zg-btn small" data-act="fetch-models">\u83B7\u53D6\u6A21\u578B\u5217\u8868</button>
                   <span class="zg-status" data-status="models"></span>
+                  <button class="zg-btn small" data-act="query-balance">\u67E5\u8BE2\u4F59\u989D</button>
+                  <span class="zg-status" data-status="balance"></span>
                   <button class="zg-btn small" data-test="vlm">\u6D4B\u8BD5\u591A\u6A21\u6001</button>
                   <span class="zg-status" data-status="vlm"></span>
                 </div>
@@ -5171,6 +5384,33 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                 <p class="zg-note">\u6240\u6709\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u5F53\u524D\u6CB9\u7334\u73AF\u5883\u4E2D\uFF0C\u4E0D\u4F1A\u8BFB\u53D6\u65E7\u63D2\u4EF6\u914D\u7F6E\uFF1B\u6E05\u7A7A\u6570\u636E\u540E\u9700\u91CD\u65B0\u586B\u5199\u3002</p>
               </section>
               <section class="zg-section">
+                <h3 class="zg-grouptitle">OTA \u66F4\u65B0</h3>
+                <div class="zg-group">
+                  <div class="zg-row">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u81EA\u52A8\u68C0\u67E5\u66F4\u65B0</span><span class="zg-rowdesc">\u6BCF\u5929\u81EA\u52A8\u68C0\u67E5\u4E00\u6B21\u65B0\u7248\u672C</span></div>
+                    <label class="zg-switch">
+                      <input type="checkbox" data-field="ota.enabled" aria-label="\u81EA\u52A8\u68C0\u67E5\u66F4\u65B0">
+                      <span class="zg-switch-track" aria-hidden="true"></span>
+                    </label>
+                  </div>
+                  <div class="zg-row wide-input">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u66F4\u65B0\u6E90\u5730\u5740</span><span class="zg-rowdesc">\u652F\u6301 GitHub Release API\u3001Release \u9875\u9762\u6216 .user.js \u76F4\u94FE</span></div>
+                    <input class="zg-input" data-field="ota.source" aria-label="\u66F4\u65B0\u6E90\u5730\u5740" placeholder="https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json">
+                  </div>
+                  ${fieldRow("\u68C0\u67E5\u95F4\u9694\uFF08\u5C0F\u65F6\uFF09", "ota.checkIntervalHours", "number")}
+                  <div class="zg-row">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u5FFD\u7565\u8BE5\u7248\u672C</span><span class="zg-rowdesc">\u586B\u5199\u540E\u4E0D\u518D\u63D0\u793A\u8BE5\u7248\u672C</span></div>
+                    <input class="zg-input" data-field="ota.skipVersion" aria-label="\u5FFD\u7565\u8BE5\u7248\u672C" placeholder="1.3.8">
+                  </div>
+                  <div class="zg-inline" style="margin-top:8px">
+                    <button class="zg-btn small" data-act="check-update">\u68C0\u67E5\u66F4\u65B0</button>
+                    <span class="zg-status" data-status="update"></span>
+                    <button class="zg-btn small primary" data-act="open-update" hidden>\u524D\u5F80\u4E0B\u8F7D</button>
+                  </div>
+                </div>
+                <p class="zg-note">OTA \u914D\u7F6E\u4EC5\u63A7\u5236\u68C0\u67E5\u63D0\u793A\uFF0C\u5B9E\u9645\u5B89\u88C5\u4ECD\u9700\u811A\u672C\u7BA1\u7406\u5668\u786E\u8BA4\u3002</p>
+              </section>
+              <section class="zg-section">
                 <h3 class="zg-grouptitle">\u6570\u636E</h3>
                 <div class="zg-group">
                   <div class="zg-row">
@@ -5318,6 +5558,18 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         }
         if (action === "fetch-models") {
           void this.fetchModels();
+          return;
+        }
+        if (action === "query-balance") {
+          void this.queryBalance();
+          return;
+        }
+        if (action === "check-update") {
+          void this.checkUpdate();
+          return;
+        }
+        if (action === "open-update") {
+          if (this.updateUrl) window.open(this.updateUrl, "_blank");
           return;
         }
         if (action === "test-thinking") {
@@ -5514,6 +5766,72 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         const message = error instanceof Error ? error.message : "\u83B7\u53D6\u5931\u8D25";
         setStatus(message, "bad");
         this.toast(error?.providerMessage ? String(error.providerMessage).slice(0, 120) : message.slice(0, 120));
+      }
+    }
+    async queryBalance() {
+      const draft = this.getDraft();
+      const status = this.shadow.querySelector('[data-status="balance"]');
+      const button = this.shadow.querySelector('[data-act="query-balance"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      setStatus("\u4F59\u989D\u67E5\u8BE2\u4E2D\u2026");
+      if (button) button.disabled = true;
+      try {
+        const result = await this.callbacks.onFetchBalance(draft);
+        setStatus(result.text, result.available ? "ok" : "bad");
+        this.toast(result.text);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "\u4F59\u989D\u67E5\u8BE2\u5931\u8D25";
+        setStatus(message, "bad");
+        this.toast(error?.providerMessage ? String(error.providerMessage).slice(0, 120) : message.slice(0, 120));
+      } finally {
+        if (button) button.disabled = false;
+      }
+    }
+    setUpdateResult(result) {
+      const status = this.shadow.querySelector('[data-status="update"]');
+      const open = this.shadow.querySelector('[data-act="open-update"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      this.updateUrl = result?.downloadUrl || result?.releaseUrl || "";
+      if (open) open.hidden = !result?.available;
+      if (!result) {
+        setStatus("");
+        return;
+      }
+      if (result.available) {
+        setStatus(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}`, "ok");
+      } else {
+        setStatus(`\u5DF2\u662F\u6700\u65B0\u7248\u672C v${result.currentVersion}`, "ok");
+      }
+    }
+    async checkUpdate() {
+      const draft = this.getDraft();
+      const status = this.shadow.querySelector('[data-status="update"]');
+      const button = this.shadow.querySelector('[data-act="check-update"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      setStatus("\u68C0\u67E5\u4E2D\u2026");
+      if (button) button.disabled = true;
+      try {
+        const result = await this.callbacks.onCheckUpdate(draft);
+        this.setUpdateResult(result);
+        this.toast(result.available ? `\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}` : `\u5DF2\u662F\u6700\u65B0\u7248\u672C v${result.currentVersion}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+        setStatus(message, "bad");
+        this.toast(message.slice(0, 120));
+      } finally {
+        if (button) button.disabled = false;
       }
     }
     populateRubricTypes() {
@@ -5838,6 +6156,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       },
       onTest: (draft) => testService(draft),
       onFetchModels: (draft) => fetchModels(draft.pipeline.vlm),
+      onFetchBalance: (draft) => fetchBalance(draft.pipeline.vlm),
+      onCheckUpdate: (draft) => runUpdateCheck(true, true, draft),
       onGenerateRubric: (draft, payload) => {
         const service = draft.pipeline.vlm;
         service.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
@@ -5932,12 +6252,34 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     if (validateConfig(config).length > 0) {
       panel.setSubtitle("\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u5B8C\u6210\u914D\u7F6E");
     }
+    void runUpdateCheck(false);
     async function testService(draft) {
       const serviceLimiter = buildLimiter(draft);
       draft.pipeline.vlm.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
       const service = draft.pipeline.vlm;
       if (!service.endpoint.trim() || !service.model.trim()) return false;
       return testConnection(service, serviceLimiter);
+    }
+    async function runUpdateCheck(force = false, fromSettings = false, draft = null) {
+      const active = draft || config;
+      if (!force && !shouldCheckUpdate(active)) return null;
+      if (!draft) {
+        active.ota.lastCheckAt = Date.now();
+        saveConfig(active);
+      }
+      try {
+        const result = await checkForUpdate(active.ota.source, ZYGR_VERSION);
+        const visible = updateIsVisible(result, active.ota.skipVersion);
+        if (visible) {
+          panel.setUpdate(result.latestVersion, result.downloadUrl || result.releaseUrl);
+          panel.toast(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}\uFF0C\u53EF\u70B9\u51FB\u9762\u677F\u300C\u65B0\u7248\u672C\u300D\u4E0B\u8F7D`);
+        }
+        settingsPanel?.setUpdateResult(visible ? result : { ...result, available: false });
+        return result;
+      } catch (error) {
+        if (fromSettings) throw error;
+        return null;
+      }
     }
     // 首次用某个模型批改前先做一次读图校验。文本模型在这一步就会被挡住，
     // 既不会写出一条 0 分历史，也不会让连续批阅一路批下去。

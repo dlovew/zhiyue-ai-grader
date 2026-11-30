@@ -21,6 +21,7 @@
     constructor(callbacks) {
       this.callbacks = callbacks;
       this.toastTimer = 0;
+      this.updateUrl = "";
       this.config = {};
       this.rubricImages = [];
       this.host = document.createElement("div");
@@ -156,7 +157,7 @@
                   </div>
                   <div class="zg-row">
                     <div class="zg-rowmain"><span class="zg-rowlabel">\u6A21\u578B</span><span class="zg-rowdesc">\u5FC5\u987B\u652F\u6301\u56FE\u7247\u8F93\u5165</span></div>
-                    <input class="zg-input" data-field="pipeline.vlm.model" style="max-width:200px" aria-label="\u6A21\u578B\u540D\u79F0">
+                    <input class="zg-input model-input" data-field="pipeline.vlm.model" aria-label="\u6A21\u578B\u540D\u79F0">
                   </div>
                   <div class="zg-row" data-model-options hidden>
                     <div class="zg-rowmain"><span class="zg-rowlabel">\u6A21\u578B\u5217\u8868</span><span class="zg-rowdesc">\u9009\u62E9\u4E00\u4E2A\u586B\u5165\u4E0A\u65B9\u6A21\u578B</span></div>
@@ -167,6 +168,8 @@
                 <div class="zg-inline" style="margin-top:8px">
                   <button class="zg-btn small" data-act="fetch-models">\u83B7\u53D6\u6A21\u578B\u5217\u8868</button>
                   <span class="zg-status" data-status="models"></span>
+                  <button class="zg-btn small" data-act="query-balance">\u67E5\u8BE2\u4F59\u989D</button>
+                  <span class="zg-status" data-status="balance"></span>
                   <button class="zg-btn small" data-test="vlm">\u6D4B\u8BD5\u591A\u6A21\u6001</button>
                   <span class="zg-status" data-status="vlm"></span>
                 </div>
@@ -330,6 +333,33 @@
                 <p class="zg-note">\u6240\u6709\u914D\u7F6E\u4EC5\u4FDD\u5B58\u5728\u5F53\u524D\u6CB9\u7334\u73AF\u5883\u4E2D\uFF0C\u4E0D\u4F1A\u8BFB\u53D6\u65E7\u63D2\u4EF6\u914D\u7F6E\uFF1B\u6E05\u7A7A\u6570\u636E\u540E\u9700\u91CD\u65B0\u586B\u5199\u3002</p>
               </section>
               <section class="zg-section">
+                <h3 class="zg-grouptitle">OTA \u66F4\u65B0</h3>
+                <div class="zg-group">
+                  <div class="zg-row">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u81EA\u52A8\u68C0\u67E5\u66F4\u65B0</span><span class="zg-rowdesc">\u6BCF\u5929\u81EA\u52A8\u68C0\u67E5\u4E00\u6B21\u65B0\u7248\u672C</span></div>
+                    <label class="zg-switch">
+                      <input type="checkbox" data-field="ota.enabled" aria-label="\u81EA\u52A8\u68C0\u67E5\u66F4\u65B0">
+                      <span class="zg-switch-track" aria-hidden="true"></span>
+                    </label>
+                  </div>
+                  <div class="zg-row wide-input">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u66F4\u65B0\u6E90\u5730\u5740</span><span class="zg-rowdesc">\u652F\u6301 GitHub Release API\u3001Release \u9875\u9762\u6216 .user.js \u76F4\u94FE</span></div>
+                    <input class="zg-input" data-field="ota.source" aria-label="\u66F4\u65B0\u6E90\u5730\u5740" placeholder="https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json">
+                  </div>
+                  ${fieldRow("\u68C0\u67E5\u95F4\u9694\uFF08\u5C0F\u65F6\uFF09", "ota.checkIntervalHours", "number")}
+                  <div class="zg-row">
+                    <div class="zg-rowmain"><span class="zg-rowlabel">\u5FFD\u7565\u8BE5\u7248\u672C</span><span class="zg-rowdesc">\u586B\u5199\u540E\u4E0D\u518D\u63D0\u793A\u8BE5\u7248\u672C</span></div>
+                    <input class="zg-input" data-field="ota.skipVersion" aria-label="\u5FFD\u7565\u8BE5\u7248\u672C" placeholder="1.3.8">
+                  </div>
+                  <div class="zg-inline" style="margin-top:8px">
+                    <button class="zg-btn small" data-act="check-update">\u68C0\u67E5\u66F4\u65B0</button>
+                    <span class="zg-status" data-status="update"></span>
+                    <button class="zg-btn small primary" data-act="open-update" hidden>\u524D\u5F80\u4E0B\u8F7D</button>
+                  </div>
+                </div>
+                <p class="zg-note">OTA \u914D\u7F6E\u4EC5\u63A7\u5236\u68C0\u67E5\u63D0\u793A\uFF0C\u5B9E\u9645\u5B89\u88C5\u4ECD\u9700\u811A\u672C\u7BA1\u7406\u5668\u786E\u8BA4\u3002</p>
+              </section>
+              <section class="zg-section">
                 <h3 class="zg-grouptitle">\u6570\u636E</h3>
                 <div class="zg-group">
                   <div class="zg-row">
@@ -477,6 +507,18 @@
         }
         if (action === "fetch-models") {
           void this.fetchModels();
+          return;
+        }
+        if (action === "query-balance") {
+          void this.queryBalance();
+          return;
+        }
+        if (action === "check-update") {
+          void this.checkUpdate();
+          return;
+        }
+        if (action === "open-update") {
+          if (this.updateUrl) window.open(this.updateUrl, "_blank");
           return;
         }
         if (action === "test-thinking") {
@@ -673,6 +715,72 @@
         const message = error instanceof Error ? error.message : "\u83B7\u53D6\u5931\u8D25";
         setStatus(message, "bad");
         this.toast(error?.providerMessage ? String(error.providerMessage).slice(0, 120) : message.slice(0, 120));
+      }
+    }
+    async queryBalance() {
+      const draft = this.getDraft();
+      const status = this.shadow.querySelector('[data-status="balance"]');
+      const button = this.shadow.querySelector('[data-act="query-balance"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      setStatus("\u4F59\u989D\u67E5\u8BE2\u4E2D\u2026");
+      if (button) button.disabled = true;
+      try {
+        const result = await this.callbacks.onFetchBalance(draft);
+        setStatus(result.text, result.available ? "ok" : "bad");
+        this.toast(result.text);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "\u4F59\u989D\u67E5\u8BE2\u5931\u8D25";
+        setStatus(message, "bad");
+        this.toast(error?.providerMessage ? String(error.providerMessage).slice(0, 120) : message.slice(0, 120));
+      } finally {
+        if (button) button.disabled = false;
+      }
+    }
+    setUpdateResult(result) {
+      const status = this.shadow.querySelector('[data-status="update"]');
+      const open = this.shadow.querySelector('[data-act="open-update"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      this.updateUrl = result?.downloadUrl || result?.releaseUrl || "";
+      if (open) open.hidden = !result?.available;
+      if (!result) {
+        setStatus("");
+        return;
+      }
+      if (result.available) {
+        setStatus(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}`, "ok");
+      } else {
+        setStatus(`\u5DF2\u662F\u6700\u65B0\u7248\u672C v${result.currentVersion}`, "ok");
+      }
+    }
+    async checkUpdate() {
+      const draft = this.getDraft();
+      const status = this.shadow.querySelector('[data-status="update"]');
+      const button = this.shadow.querySelector('[data-act="check-update"]');
+      const setStatus = (text, state = "") => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = `zg-status${state ? ` ${state}` : ""}`;
+      };
+      setStatus("\u68C0\u67E5\u4E2D\u2026");
+      if (button) button.disabled = true;
+      try {
+        const result = await this.callbacks.onCheckUpdate(draft);
+        this.setUpdateResult(result);
+        this.toast(result.available ? `\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}` : `\u5DF2\u662F\u6700\u65B0\u7248\u672C v${result.currentVersion}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+        setStatus(message, "bad");
+        this.toast(message.slice(0, 120));
+      } finally {
+        if (button) button.disabled = false;
       }
     }
     populateRubricTypes() {
