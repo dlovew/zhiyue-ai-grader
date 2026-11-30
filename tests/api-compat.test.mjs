@@ -169,6 +169,8 @@ test('设置面板长输入框使用独占行与加宽模型输入', () => {
   assert.match(built, /\.zg-input\.model-input \{ flex: 1 1 260px/);
   assert.match(built, /class="zg-row wide-input"/);
   assert.match(built, /class="zg-input model-input"/);
+  const settings = readSource('src/ui/settings.ts');
+  assert.match(settings, /<div class="zg-row wide-input">[\s\S]{0,320}data-field="ota\.skipVersion"/);
 });
 
 test('手动提交的一次提交勾选框已接入确认跳过逻辑', () => {

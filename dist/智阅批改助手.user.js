@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
-// @version      1.3.10
+// @version      1.3.11
 // @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
@@ -18,7 +18,7 @@
 // ==/UserScript==
 "use strict";
 (() => {
-var ZYGR_VERSION = "1.3.10";
+var ZYGR_VERSION = "1.3.11";
   // src/adapters/zhixue.ts
   var SELECTORS = {
     answerImage: 'div[name="topicImg"] img',
@@ -5398,9 +5398,9 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                     <input class="zg-input" data-field="ota.source" aria-label="\u66F4\u65B0\u6E90\u5730\u5740" placeholder="https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json">
                   </div>
                   ${fieldRow("\u68C0\u67E5\u95F4\u9694\uFF08\u5C0F\u65F6\uFF09", "ota.checkIntervalHours", "number")}
-                  <div class="zg-row">
+                  <div class="zg-row wide-input">
                     <div class="zg-rowmain"><span class="zg-rowlabel">\u5FFD\u7565\u8BE5\u7248\u672C</span><span class="zg-rowdesc">\u586B\u5199\u540E\u4E0D\u518D\u63D0\u793A\u8BE5\u7248\u672C</span></div>
-                    <input class="zg-input" data-field="ota.skipVersion" aria-label="\u5FFD\u7565\u8BE5\u7248\u672C" placeholder="1.3.8">
+                    <input class="zg-input" data-field="ota.skipVersion" aria-label="\u5FFD\u7565\u8BE5\u7248\u672C" placeholder="1.3.11">
                   </div>
                   <div class="zg-inline" style="margin-top:8px">
                     <button class="zg-btn small" data-act="check-update">\u68C0\u67E5\u66F4\u65B0</button>
