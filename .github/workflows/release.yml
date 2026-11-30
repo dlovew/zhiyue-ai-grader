@@ -30,7 +30,9 @@ jobs:
 
       - name: Read version
         id: version
-        run: echo "value=$(node -p \"require('./version.json').version\")" >> "$GITHUB_OUTPUT"
+        run: |
+          VERSION=$(node -p "require('./version.json').version")
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Prepare ASCII asset name with version
         env:
