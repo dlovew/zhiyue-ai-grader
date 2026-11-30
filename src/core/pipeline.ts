@@ -60,13 +60,16 @@ async function gradeQuestion(options) {
   const { config, question, cache, rateLimiter } = options;
   const wanted = normalizeThinkingMode(config.pipeline.thinkingMode !== void 0 ? config.pipeline.thinkingMode : config.pipeline.disableThinking);
   const forcedByModel = wanted === "off" && isForcedThinkingModel(config.pipeline.vlm.platform, config.pipeline.vlm.model);
-  // 已知强制思考的模型直接按「模型默认」走，省掉一次注定失败的 400 请求。
-  config.pipeline.vlm.thinkingMode = forcedByModel ? "auto" : clampThinkingLevel(config.pipeline.vlm.platform, wanted);
+  // 只在局部副本上收敛思考档位：直接改 config 会把用户选的「关闭」悄悄固化成 auto 并写进存储。
+  const gradeService = {
+    ...config.pipeline.vlm,
+    // 已知强制思考的模型直接按「模型默认」走，省掉一次注定失败的 400 请求。
+    thinkingMode: forcedByModel ? "auto" : clampThinkingLevel(config.pipeline.vlm.platform, wanted)
+  };
   const startedAt = Date.now();
   const stage = (name, detail) => options.events?.onStage?.(name, detail);
   const reviewReasons = [];
   const maxScore = config.context.maxScore > 0 ? config.context.maxScore : question.maxScore;
-  const gradeService = config.pipeline.vlm;
   if (!configured(gradeService)) throw new Error("\u6279\u6539\u670D\u52A1\u672A\u914D\u7F6E\u5B8C\u6574\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u586B\u5199\u591A\u6A21\u6001\u670D\u52A1\u7684\u63A5\u53E3\u5730\u5740\u4E0E\u6A21\u578B");
   // 学科策略优先于手动尺寸；未选学科时完全按手动参数。
   const imageOptions = resolveImageOptions(config);
@@ -105,10 +108,9 @@ async function gradeQuestion(options) {
     throw new Error("\u672A\u83B7\u53D6\u5230\u53EF\u7528\u4F5C\u7B54\u56FE\u7247\uFF1A\u56FE\u7247\u94FE\u63A5\u53EF\u80FD\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u6309\u6D4F\u89C8\u5668 F5 \u5237\u65B0\u5F53\u524D\u9605\u5377\u9875\uFF0C\u6216\u9000\u51FA\u540E\u91CD\u65B0\u8FDB\u5165\u9605\u5377\u4EFB\u52A1\u518D\u8BD5");
   }
   const payloadImages = usable;
-  const prompt = buildGradingPrompt(question, config.context, {
-    outputMode,
-    removedImages: removed.length
-  });
+  // 固定段落必须逐字不变才能命中平台前缀缓存：剔除张数这类动态值不能进提示词，
+  // 只能在复核原因里体现（prompt.ts 里那句「已剔除空白或重复图片」是固定文案）。
+  const prompt = buildGradingPrompt(question, config.context, { outputMode });
   stage("\u6A21\u578B\u8BC4\u5206", gradeService.model);
   const grade = await runGrade(gradeService, question, maxScore, prompt, payloadImages, config, rateLimiter, imageOptions, forcedByModel);
   // 同一道题连续多份都拿不到前缀命中时，在结果里留一个可点击的排查入口。
@@ -143,6 +145,10 @@ async function gradeQuestion(options) {
   // 无法辨认却给了分：多半是模型凭印象打分，必须人工确认。
   if (grade.status === "illegible" && grade.score > 0) {
     reviewReasons.push("\u8BC6\u522B\u4E3A\u65E0\u6CD5\u8FA8\u8BA4\u5374\u7ED9\u4E86\u6B63\u5206\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9E");
+  }
+  // 声称看不清图却给了分：不再按能力问题作废（避免学生引用原句被误伤），但必须让人看一眼。
+  if (Number(grade.score) > 0 && /(?:\u56FE\u7247|\u56FE\u50CF)(?:\u65E0\u6CD5|\u4E0D\u80FD)\u8FA8\u8BA4|\u65E0\u6CD5\u5224\u65AD\u4F5C\u7B54\u5185\u5BB9/.test(String(grade.reason || ""))) {
+    reviewReasons.push("\u6A21\u578B\u79F0\u56FE\u7247\u65E0\u6CD5\u8FA8\u8BA4\u5374\u7ED9\u4E86\u6B63\u5206\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9E");
   }
   if (grade.scoreUncertain) reviewReasons.push("\u672A\u80FD\u4ECE\u6A21\u578B\u8F93\u51FA\u4E2D\u786E\u5B9A\u5206\u6570\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9A");
   // 截断捞回的结果：总分可用但明细/评语可能不全，必须人工复核，不允许直接提交。

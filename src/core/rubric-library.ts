@@ -90,10 +90,15 @@
       if (key !== slot) migrated = true;
       if (!key || !isRecord(entry)) {
         migrated = true;
+        // 坏记录会被丢弃并落盘：留一条日志，别让数据静默消失。
+        console.warn("[\u667A\u9605\u6279\u6539\u52A9\u624B] \u8BC4\u5206\u6807\u51C6\u5E93\u91CC\u6709\u65E0\u6CD5\u8BC6\u522B\u7684\u8BB0\u5F55\uFF0C\u5DF2\u4E22\u5F03\uFF1A", slot);
         return;
       }
       const previous = normalized[key];
-      if (!previous || (Number(entry.updatedAt) || 0) > (Number(previous.updatedAt) || 0)) normalized[key] = entry;
+      const prevAt = Number(previous?.updatedAt) || 0;
+      const nextAt = Number(entry.updatedAt) || 0;
+      // 时间相同（旧数据都没有 updatedAt）时优先保留本来就是接口口径的那条，结果才可复现。
+      if (!previous || nextAt > prevAt || (nextAt === prevAt && slot === key)) normalized[key] = entry;
     });
     if (migrated) saveRubricLibrary(normalized);
     return normalized;
@@ -111,7 +116,11 @@
     const split = key.indexOf("|");
     if (split < 0 || key.slice(0, split) !== "paper") return null;
     const topic = key.slice(split + 1);
-    const matches = Object.keys(library).filter((item) => item.endsWith(`|${topic}`));
+    // 只在「题号段完全相同」的槽位里找，用 endsWith 做子串匹配会串到别的题目上。
+    const matches = Object.keys(library).filter((item) => {
+      const index = item.indexOf("|");
+      return index > 0 && item.slice(index + 1) === topic;
+    });
     return matches.length === 1 ? library[matches[0]] : null;
   }
   function putRubricPreset(slot, context) {

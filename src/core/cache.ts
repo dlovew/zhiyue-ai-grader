@@ -53,7 +53,7 @@ function makeGradeCacheKey(input) {
   return `grade:v2:${hashString(payload)}:${input.promptVersion}`;
 }
 // 入库前去冗余：模型原文（raw）与 cacheKey 只在当前会话需要，存进缓存会白占配额。
-var CACHE_RESULT_FIELDS = ["status", "score", "subScores", "reason", "confidence", "maxScore", "pipeline", "needsReview", "reviewReasons", "model", "createdAt"];
+var CACHE_RESULT_FIELDS = ["status", "score", "subScores", "reason", "confidence", "maxScore", "pipeline", "needsReview", "reviewReasons", "model", "createdAt", "truncated", "scoreUncertain", "scoreAdjusted", "thinkingForced"];
 function compactCacheResult(result) {
   if (!isRecord(result)) return result;
   const compact = {};
@@ -149,7 +149,9 @@ function modelCacheEverHit(platform, model) {
 
 var CacheStore = class {
   constructor(ttlDays, maxEntries = 2000, options = {}) {
-    this.ttlDays = ttlDays;
+    // 填 0 / 负数会让 limit=0，每次 set 都立刻把刚写入的条目删光（缓存等于静默关闭）。
+    const days = Number(ttlDays);
+    this.ttlDays = days > 0 ? Math.min(days, 3650) : (ttlDays === void 0 || ttlDays === null ? 30 : 1);
     this.maxEntries = Math.max(50, Math.min(2e4, Number(maxEntries) || 2000));
     this.onStorageError = typeof options?.onStorageError === "function" ? options.onStorageError : null;
     const raw = readJson(STORAGE_KEYS.cache, {});
@@ -157,6 +159,8 @@ var CacheStore = class {
     this.dirty = false;
     this.timer = 0;
     this.warned = false;
+    this.pruneAt = Date.now();
+    this.writeFailures = 0;
     this.prune();
   }
   // 只淘汰一批（10%），避免每次写入都对全表排序；返回是否有变化。
@@ -183,11 +187,21 @@ var CacheStore = class {
   get(key) {
     const envelope = this.data[key];
     if (!isRecord(envelope)) return void 0;
+    // 页面长时间开着时也会跨过 TTL：读取同样要校验，不能只靠写入时清理。
+    if (Date.now() - Number(envelope.savedAt || 0) > this.ttlDays * 864e5) {
+      delete this.data[key];
+      this.scheduleWrite();
+      return void 0;
+    }
     return envelope.data;
   }
   set(key, data) {
     this.data[key] = { v: 2, savedAt: Date.now(), data: compactCacheResult(data) };
-    this.prune();
+    // 全表扫描不必每份卷都做：超量或过了清理窗口时再扫一次。
+    if (this.size() > this.maxEntries || Date.now() - this.pruneAt > 6e4) {
+      this.prune();
+      this.pruneAt = Date.now();
+    }
     this.scheduleWrite();
   }
   // 批改是连续的高频操作，逐条写盘会让每次批改都序列化整张缓存表；
@@ -209,11 +223,19 @@ var CacheStore = class {
     const ok = writeJson(STORAGE_KEYS.cache, this.data);
     if (ok) {
       this.dirty = false;
+      this.writeFailures = 0;
       return true;
     }
     if (!this.warned) {
       this.warned = true;
       this.onStorageError?.();
+    }
+    // 配额满或存储被锁时退避重试几次：只置 dirty 会让最后几份结果在关页时彻底丢失。
+    this.writeFailures += 1;
+    if (this.writeFailures <= 3) {
+      window.setTimeout(() => {
+        if (this.dirty) this.flush();
+      }, 3000 * this.writeFailures);
     }
     return false;
   }

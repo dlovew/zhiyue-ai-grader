@@ -3,6 +3,8 @@
     answerImage: 'div[name="topicImg"] img',
     answerImageNew: ".enhance-definition-bright",
     scoreInput: 'input[type="number"]',
+    // 兜底只在已知打分容器里找：容器页的分页框、搜索框也是数字框，误填会把分数写错地方。
+    scoreInputNarrow: '#containter_topicTxt input[type="number"], #txt_marking_all',
     scorePlaceholder: 'input[placeholder*="\u5206"]',
     topicInputs: "#containter_topicTxt input[name='topicTxt']",
     topicInputsNew: 'input[name="topicTxt"]',
@@ -253,6 +255,24 @@
     const values = [Number(element.getAttribute("score")), Number(element.placeholder?.match(/满分\s*(\d+(?:\.\d+)?)/)?.[1])];
     return values.find((value) => Number.isFinite(value) && value > 0) ?? 0;
   }
+  // 分页、搜索框也是数字框：兜底时排除这些区域，避免把分数写进翻页框。
+  var AUXILIARY_INPUT_AREA = '.ant-pagination, .pagination, .pager, [class*="pagination"], [class*="search"], nav, header';
+  function isAuxiliaryInput(element) {
+    try {
+      return Boolean(element.closest(AUXILIARY_INPUT_AREA));
+    } catch {
+      return false;
+    }
+  }
+  // 通用数字框兜底：只在「看起来是阅卷页」时使用——有提交按钮，或已有题号/作答图容器。
+  // 首份卷加载早期提交按钮还没渲染、但题号容器已出现时仍能读题；容器页只有分页框，不会被误认。
+  function fallbackScoreInput(root) {
+    const looksLikeMarking = hasSubmitButton(root) || Boolean(root.querySelector('#containter_topicTxt, #topicImgContent, div[name="topicImg"]'));
+    if (!looksLikeMarking) return null;
+    const candidates = Array.from(root.querySelectorAll(SELECTORS.scoreInput))
+      .filter((element) => visible(element) && !isAuxiliaryInput(element));
+    return candidates[0] || null;
+  }
   function getScoreInputs(doc) {
     const root = doc ?? getMarkingRoot() ?? mainDoc();
     const oldSubs = Array.from(root.querySelectorAll(SELECTORS.topicInputs)).filter(visible);
@@ -273,7 +293,11 @@
         index
       }));
     }
-    const total = root.querySelector(SELECTORS.scorePlaceholder) ?? root.querySelector(SELECTORS.scoreInput) ?? root.querySelector(SELECTORS.totalInput);
+    // 顺序：已知容器里的数字框 → 任意数字框（仅当该根节点确实有提交按钮，排除容器页）。
+    const total = root.querySelector(SELECTORS.scorePlaceholder)
+      ?? root.querySelector(SELECTORS.scoreInputNarrow)
+      ?? root.querySelector(SELECTORS.totalInput)
+      ?? fallbackScoreInput(root);
     if (!total || !visible(total)) return [];
     return [{ element: total, label: "\u603B\u5206", maxScore: scoreMaximum(total), index: 0 }];
   }
@@ -345,9 +369,16 @@
   function markHookActive() {
     commitFeed.active = true;
   }
+  // 提交回执三态：成功 / 明确失败 / 无法识别。无法识别时不能当「平台拒绝」，
+  // 否则 result:"ok"、success:1 这类成功回执会被误报成失败，诱发老师重复提交。
   function pushCommitSignal(result) {
     commitFeed.active = true;
-    commitFeed.last = { ok: String(result || "").toLowerCase() === "success", result: String(result || ""), at: Date.now() };
+    const text = String(result || "").trim();
+    const lower = text.toLowerCase();
+    const ok = lower === "success" || lower === "ok" || lower === "true" || lower === "1";
+    const failed = lower === "fail" || lower === "failed" || lower === "failure"
+      || lower === "error" || lower === "false" || lower === "-1";
+    commitFeed.last = { ok, failed, unknown: !ok && !failed, result: text, at: Date.now() };
   }
   function resetCommitSignal() {
     commitFeed.last = null;
@@ -380,15 +411,20 @@
         return { ok: false, error: `\u7B2C ${i + 1} \u4E2A\u5206\u6570\u4E0D\u662F\u6709\u6548\u6570\u5B57` };
       }
     }
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    if (!setter) return { ok: false, error: "\u6253\u5206\u6846\u4E0D\u53EF\u5199" };
     for (let i = 0; i < inputs.length; i += 1) {
       const input = inputs[i].element;
       const target = Math.round(Number(scores[i]) * 10) / 10;
+      // iframe / shadow root 里的 input 属于另一个 realm：setter 与 Event 必须取自它自己的 window，
+      // 用顶层 window 的构造器会让部分框架的 form 同步不触发。
+      const view = input.ownerDocument?.defaultView || null;
+      const proto = (view?.HTMLInputElement || HTMLInputElement).prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (!setter) return { ok: false, error: "\u6253\u5206\u6846\u4E0D\u53EF\u5199" };
+      const EventCtor = view?.Event || Event;
       setter.call(input, String(target));
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-      input.dispatchEvent(new Event("blur", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("input", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("change", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("blur", { bubbles: true }));
       // 回读校验：值不一致说明页面拒收或被其它脚本覆盖，必须中止。
       if (String(input.value).trim() === "" || Number(input.value) !== target) {
         return { ok: false, error: `\u7B2C ${i + 1} \u4E2A\u6253\u5206\u6846\u56DE\u8BFB\u4E0D\u4E00\u81F4\uFF08\u671F\u671B ${target}\uFF0C\u5B9E\u9645 ${input.value}\uFF09` };
@@ -450,6 +486,8 @@
   async function waitForNextPaper(oldIdentity, oldScan = "", timeout = 25e3) {
     if (!oldIdentity && !oldScan) return false;
     const startedAt = Date.now();
+    // 隐藏标签页时暂停倒计时，但仍要有墙钟硬上限：一直隐藏不能每 200ms 无限循环。
+    const hardDeadline = startedAt + Math.max(timeout * 4, 12e4);
     // 主判据（scanRecordId 变化）只在前 8 秒内生效：接口没反应就退回图片判定。
     const scanWindow = 8e3;
     let remaining = timeout;
@@ -458,6 +496,7 @@
     let stable = 0;
     while (remaining > 0) {
       const now = Date.now();
+      if (now > hardDeadline) return false;
       const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
       // 页面不可见（切到其它标签页/最小化）时暂停倒计时，避免切走一会儿就判定换卷失败。
       if (!hidden) remaining -= now - lastTick;

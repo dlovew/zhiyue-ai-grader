@@ -28,6 +28,11 @@
   }
   function removeKey(key) {
     try {
+      // 真删除：只写空串会留下一个空键，既占配额，「清空全部数据」也名不副实。
+      if (typeof GM_deleteValue === "function") {
+        GM_deleteValue(key);
+        return;
+      }
       GM_setValue(key, "");
     } catch {
       console.warn("[\u667A\u9605\u6279\u6539\u52A9\u624B] \u6570\u636E\u6E05\u7406\u5931\u8D25");

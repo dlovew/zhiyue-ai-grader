@@ -10,8 +10,41 @@
   function clearHistory() {
     removeKey(STORAGE_KEYS.history);
   }
+  // 旧版本写进过 result: null 或缺数组字段的记录：导出前统一补齐，
+  // 否则 subScoreText / reviewReasons.join 会直接抛错，用户只看到「点了没反应」。
+  function normalizeHistoryEntry(entry) {
+    if (!entry || typeof entry !== "object" || !entry.question) return null;
+    const result = entry.result && typeof entry.result === "object" ? entry.result : null;
+    const missing = !result;
+    const usage = result && result.usage && typeof result.usage === "object" ? result.usage : null;
+    const reviewReasons = Array.isArray(result?.reviewReasons) && result.reviewReasons.length > 0
+      ? result.reviewReasons
+      : (missing ? ["\u5206\u6570\u4E22\u5931"] : []);
+    return {
+      ...entry,
+      result: {
+        ...(result || {}),
+        status: result?.status || "unknown",
+        score: Number(result?.score) || 0,
+        maxScore: Number(result?.maxScore) || Number(entry.question.maxScore) || 0,
+        pipeline: result?.pipeline || "-",
+        model: result?.model || "-",
+        reason: result?.reason || (missing ? "\u8FD9\u6761\u8BB0\u5F55\u7684\u5206\u6570\u4E22\u5931\u4E86\uFF0C\u5EFA\u8BAE\u91CD\u65B0\u6279\u6539" : ""),
+        needsReview: missing ? true : Boolean(result?.needsReview),
+        subScores: Array.isArray(result?.subScores) ? result.subScores : [],
+        reviewReasons,
+        elapsedMs: Number(result?.elapsedMs) || 0,
+        usage
+      }
+    };
+  }
+  function normalizeHistoryForExport(entries) {
+    return (Array.isArray(entries) ? entries : []).map(normalizeHistoryEntry).filter(Boolean);
+  }
   function csvCell(value) {
-    const text = value === void 0 || value === null ? "" : String(value);
+    let text = value === void 0 || value === null ? "" : String(value);
+    // 防公式注入：评语等字段来自模型输出，Excel 会把 = + - @ 开头的单元格当公式执行。
+    if (/^[=+\-@\t\r\n]/.test(text)) text = `'${text}`;
     return `"${text.replace(/"/g, '""')}"`;
   }
   function subScoreText(entry) {
@@ -75,6 +108,7 @@
     };
   }
   function toCsv(entries) {
+    const list = normalizeHistoryForExport(entries);
     const header = [
       "\u65F6\u95F4",
       "\u9898\u53F7",
@@ -100,7 +134,7 @@
       "\u547D\u4E2D",
       "\u8017\u65F6\uFF08\u79D2\uFF09"
     ];
-    const rows = entries.map((entry) => {
+    const rows = list.map((entry) => {
       const usage = entryUsage(entry);
       const id = entryIdentity(entry);
       return [
@@ -129,7 +163,7 @@
         entryElapsed(entry)
       ];
     });
-    const summary = summarizeEntries(entries);
+    const summary = summarizeEntries(list);
     // 末尾追加一行汇总：第 3～17 列是逐条字段，留空避免与逐条数据混读；只填合计列。
     const summaryRow = [
       "\u6C47\u603B",
@@ -149,7 +183,8 @@
     return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
   function toHtml(entries) {
-    const rows = entries.map((entry) => {
+    const list = normalizeHistoryForExport(entries);
+    const rows = list.map((entry) => {
       const usage = entryUsage(entry);
       const identity = entryIdentity(entry);
       return `
@@ -185,7 +220,7 @@
   th{background:#eef2ff;color:#3730a3}tr:nth-child(even){background:#f8fafc}
   .zygr-summary{margin:0 0 14px;padding:10px 12px;border-radius:10px;background:#eef2ff;color:#3730a3;font-size:13px}
   </style></head><body><h1>\u667A\u9605\u6279\u6539\u52A9\u624B \xB7 \u5386\u53F2\u5BFC\u51FA</h1>
-  <p class="zygr-summary">${escapeHtml(summaryText(entries))}</p>
+  <p class="zygr-summary">${escapeHtml(summaryText(list))}</p>
   <table><thead><tr><th>\u65F6\u95F4</th><th>\u9898\u53F7</th><th>\u63A5\u53E3\u9898\u53F7</th><th>\u626B\u63CF\u8BB0\u5F55ID</th><th>\u5B66\u53F7</th><th>\u94FE\u8DEF</th><th>\u6A21\u578B</th><th>\u72B6\u6001</th><th>\u5F97\u5206</th><th>\u5C0F\u9898\u5206</th><th>\u4F9D\u636E</th><th>\u786E\u8BA4\u5206</th><th>\u590D\u6838</th><th>\u8F93\u5165 Token</th><th>\u524D\u7F00\u547D\u4E2D</th><th>\u8F93\u51FA Token</th><th>\u601D\u8003 Token</th><th>\u547D\u4E2D</th><th>\u8017\u65F6\uFF08\u79D2\uFF09</th><th>\u6807\u8BB0</th></tr></thead><tbody>${rows}</tbody></table>
   </body></html>`;
   }

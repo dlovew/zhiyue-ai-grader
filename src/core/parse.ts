@@ -47,7 +47,15 @@
     const rawIndexes = value
       .map((item) => Number(asRecord(item)?.i ?? asRecord(item)?.index))
       .filter((index) => Number.isInteger(index) && index >= 0);
-    const shifted = rawIndexes.length > 0 && !rawIndexes.includes(0) && Math.max(...rawIndexes) <= subQuestions.length;
+    // 只在「编号恰好覆盖 1..n 且 n 等于小题数」时才左移：只返回一个 i=1 时，
+    // 它可能本来指第 2 题，盲目左移会在面板上显示错误的题目归属。
+    const shifted = rawIndexes.length > 0
+      && !rawIndexes.includes(0)
+      && subQuestions.length > 0
+      && rawIndexes.length === subQuestions.length
+      && new Set(rawIndexes).size === rawIndexes.length
+      && Math.max(...rawIndexes) === subQuestions.length
+      && Math.min(...rawIndexes) === 1;
     return value.flatMap((item) => {
       const record = asRecord(item);
       if (!record) return [];
@@ -166,6 +174,8 @@
         continue;
       }
       if (ch === "}" || ch === "]") {
+        // 配对校验：多出来的右括号会让 stack 提前清空，后面补齐的候选必然解析失败。
+        if (stack.length === 0 || stack[stack.length - 1] !== ch) return null;
         stack.pop();
         marks.push(i);
         continue;
@@ -215,9 +225,17 @@
   // 文本模型常把「看不到图」包装成一个合法的 legible + 0 分。分数 0、状态却是「可辨认」、
   // 理由又说图片无法辨认时，不能当成学生答错；按能力问题作废，避免整批写下 0 分。
   function isVisionBlockedResult(grade, raw) {
-    if (looksLikeVisionFailure(`${grade?.reason || ""}\n${raw || ""}`)) return true;
-    const reason = `${grade?.reason || ""}\n${raw || ""}`;
-    return Number(grade?.score) === 0
+    const score = Number(grade?.score) || 0;
+    const hasSubScore = Array.isArray(grade?.subScores) && grade.subScores.some((item) => Number(item?.score) > 0);
+    // 给过分、或小题有得分，说明模型确实看到了图：评语里引用的句子不能当作能力问题。
+    // 否则学生作文里出现「无法查看图片」被模型抄进评语，就会误停整个连续批阅。
+    if (score > 0 || hasSubScore) return false;
+    const reason = String(grade?.reason || "");
+    if (looksLikeVisionFailure(reason)) return true;
+    // 完全没解析出结构时（纯文本拒答），才退回扫原文。
+    const parsedNothing = score === 0 && !(grade?.subScores || []).length;
+    if (parsedNothing && looksLikeVisionFailure(raw)) return true;
+    return score === 0
       && grade?.status === "legible"
       && /(?:图片|图像)(?:无法|不能)辨认|无法判断作答内容/.test(reason);
   }

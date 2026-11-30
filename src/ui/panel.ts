@@ -31,6 +31,8 @@
       this.callbacks = callbacks;
       this.toastTimer = 0;
       this.cacheMiss = null;
+      // 改分状态：总分与小题谁被手动改过，决定提交时以谁为准（见 main.ts applyScoreEdits）。
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
       this.updateUrl = "";
       this.host = document.createElement("div");
       this.host.className = "zygr-host";
@@ -57,7 +59,7 @@
             <div class="zp-titleline">
               <strong>\u667A\u9605\u6279\u6539\u52A9\u624B</strong>
               <span class="zp-ver" id="zygr-version" title="\u5F53\u524D\u811A\u672C\u7248\u672C">v--</span>
-              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u65B0\u7248\u672C" hidden></button>
+              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u66F4\u65B0" disabled>\u68C0\u67E5\u4E2D\u2026</button>
             </div>
             <span class="zp-sub" id="zygr-subtitle">\u7B49\u5F85\u8BFB\u53D6\u9898\u76EE</span>
           </div>
@@ -281,17 +283,49 @@
     setUpdate(version, url) {
       const button = this.shadow.querySelector("#zygr-update");
       const badge = this.shadow.querySelector("#zygr-update-badge");
-      this.updateUrl = String(url || "");
+      const state = String(version || "");
+      const hasUpdate = state !== "checking" && state !== "failed" && state !== "";
+      this.updateUrl = hasUpdate ? String(url || "") : "";
       if (button) {
-        button.hidden = !version;
-        button.textContent = version ? `\u65B0\u7248\u672C ${version}` : "";
-        button.title = version ? `\u524D\u5F80\u4E0B\u8F7D ${version}` : "";
+        button.hidden = !hasUpdate;
+        button.textContent = hasUpdate ? `\u65B0\u7248\u672C ${state}` : "";
+        button.title = hasUpdate ? `\u524D\u5F80\u4E0B\u8F7D ${state}` : "";
       }
-      if (badge) {
-        badge.hidden = !version;
-        badge.textContent = version ? `\u2192 v${version}` : "";
-        badge.title = version ? `\u6709\u65B0\u7248\u672C v${version}` : "";
+      if (!badge) return;
+      badge.hidden = false;
+      if (state === "checking") {
+        badge.textContent = "\u68C0\u67E5\u4E2D\u2026";
+        badge.title = "\u68C0\u67E5\u4E2D\u2026";
+      } else if (state === "failed") {
+        badge.textContent = "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+        badge.title = "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+      } else if (hasUpdate) {
+        badge.textContent = `\u6709\u66F4\u65B0 \u2192 v${state}`;
+        badge.title = `\u524D\u5F80\u4E0B\u8F7D v${state}`;
+      } else {
+        badge.textContent = "\u5DF2\u662F\u6700\u65B0\u7248";
+        badge.title = "\u5DF2\u662F\u6700\u65B0\u7248";
       }
+      badge.disabled = !hasUpdate;
+      if (hasUpdate) badge.setAttribute("data-act", "update");
+      else badge.removeAttribute("data-act");
+    }
+    // 本轮根本没检查（间隔未到 / OTA 已关闭）：清空徽标，不能显示「已是最新版本」误导用户。
+    clearUpdate() {
+      this.updateUrl = "";
+      const button = this.shadow.querySelector("#zygr-update");
+      if (button) {
+        button.hidden = true;
+        button.textContent = "";
+        button.title = "";
+      }
+      const badge = this.shadow.querySelector("#zygr-update-badge");
+      if (!badge) return;
+      badge.hidden = true;
+      badge.textContent = "";
+      badge.title = "";
+      badge.disabled = true;
+      badge.removeAttribute("data-act");
     }
     setBusy(busy, label = "\u5904\u7406\u4E2D") {
       this.shadow.querySelectorAll('.zp-foot .zp-btn:not([data-act="continuous"]), .zp-quiet, [data-output-mode]').forEach((button) => {
@@ -335,6 +369,8 @@
       const container = this.q("#zygr-result");
       container.replaceChildren();
       this.cacheMiss = result.cacheMiss || null;
+      // 重新渲染即回到「未修改」状态：提交前回显一次最终结果，改分归属不会跨结果残留。
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
 
       const head = document.createElement("div");
       head.className = "zp-scorehead";
@@ -353,6 +389,24 @@
       scoreInput.value = String(Math.round(result.score * 10) / 10);
       scoreInput.title = "\u53EF\u76F4\u63A5\u4FEE\u6539\u603B\u5206";
       scoreInput.setAttribute("aria-label", "\u603B\u5206");
+      scoreInput.addEventListener("input", () => {
+        this.scoreDirty.total = true;
+        this.scoreDirty.sub = false;
+        this.scoreDirty.lastEdited = "total";
+      });
+      // 只改小题时总分跟着走，避免面板显示与提交值不一致；总分被手动改过就不再自动覆盖。
+      const syncTotalFromSubs = () => {
+        if (this.scoreDirty.total) return;
+        const inputs = [...this.shadow.querySelectorAll(".zp-subinput")];
+        if (inputs.length === 0) return;
+        // 空框提交时会被跳过（沿用原分），同步总分也要按原分算，否则面板显示与最终提交值不一致。
+        const sum = inputs.reduce((total, input) => {
+          const raw = String(input.value).trim();
+          const value = raw === "" ? Number(input.dataset.initial) || 0 : Number(raw) || 0;
+          return total + value;
+        }, 0);
+        scoreInput.value = String(Math.round(sum * 10) / 10);
+      };
       const unit = document.createElement("span");
       unit.textContent = `/ ${result.maxScore || "\u2014"}`;
       score.append(scoreInput, unit);
@@ -403,9 +457,17 @@
           subInput.max = String(item.maxScore || 999);
           subInput.step = "0.5";
           subInput.value = String(Math.round(Number(item.score) * 10) / 10);
+          // 记下原始分：清空输入框时总分按原分同步，与提交时「空框跳过」的口径保持一致。
+          subInput.dataset.initial = String(Number(item.score) || 0);
           subInput.dataset.scoreIndex = String(index);
           subInput.title = "\u53EF\u76F4\u63A5\u4FEE\u6539\u8BE5\u5C0F\u9898\u5F97\u5206";
           subInput.setAttribute("aria-label", `\u5C0F\u9898 ${item.label} \u5F97\u5206`);
+          subInput.addEventListener("input", () => {
+            this.scoreDirty.sub = true;
+            this.scoreDirty.total = false;
+            this.scoreDirty.lastEdited = "sub";
+            syncTotalFromSubs();
+          });
           const max = document.createElement("em");
           max.textContent = `/ ${item.maxScore || "\u2014"}`;
           wrap.append(subInput, max);
@@ -522,6 +584,7 @@
       const container = this.q("#zygr-result");
       container.replaceChildren();
       this.cacheMiss = null;
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
       this.hideCacheHelp();
       const empty = document.createElement("div");
       empty.className = "zp-empty";
@@ -529,13 +592,18 @@
       container.appendChild(empty);
       this.setStage("\u5C31\u7EEA");
     }
+    // 返回「输入框现值 + 谁被改过」：清空的框按 null 处理，不能当 0 写进平台。
     getScoreEdits() {
       const total = this.shadow.querySelector(".zp-total");
       const subInputs = [...this.shadow.querySelectorAll(".zp-subinput")];
-      const subScores = subInputs.map((input) => Number(input.value));
+      const subScores = subInputs.map((input) => (input.value.trim() === "" ? null : Number(input.value)));
+      const totalValue = total && total.value.trim() !== "" ? Number(total.value) : null;
       return {
-        total: total && total.value.trim() !== "" ? Number(total.value) : null,
-        subScores: subInputs.length ? subScores : null
+        total: Number.isFinite(totalValue) ? totalValue : null,
+        subScores: subInputs.length ? subScores : null,
+        totalDirty: Boolean(this.scoreDirty.total),
+        subDirty: Boolean(this.scoreDirty.sub),
+        lastEdited: this.scoreDirty.lastEdited || ""
       };
     }
     toast(message) {

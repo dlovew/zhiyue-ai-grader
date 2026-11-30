@@ -41,18 +41,42 @@
   function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
-  function merge(base, patch) {
-    if (!isRecord(patch) || !isRecord(base)) return base;
-    const result = { ...base };
-    for (const [key, value] of Object.entries(patch)) {
-      if (!(key in result)) continue;
-      const current = result[key];
-      result[key] = isRecord(current) && isRecord(value) ? merge(current, value) : value;
-    }
-    return result;
-  }
   function clone(value) {
     return JSON.parse(JSON.stringify(value));
+  }
+  // 按默认值的类型规整外部输入：字符串只收字符串、数字只收有限数、嵌套对象递归兜底。
+  // 导入的备份或损坏的本地数据不能把默认配置覆盖成 null / 数字，否则 validateConfig 会抛错、脚本起不来。
+  function coerceValue(fallback, value) {
+    if (typeof fallback === "number") {
+      // null / 布尔 / 空串都不该变成 0：清空一个数字项应回退默认值，而不是把上限调成 0。
+      if (typeof value !== "number" && typeof value !== "string") return fallback;
+      if (String(value).trim() === "") return fallback;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : fallback;
+    }
+    if (typeof fallback === "boolean") return typeof value === "boolean" ? value : fallback;
+    if (typeof fallback === "string") return typeof value === "string" ? value : fallback;
+    if (Array.isArray(fallback)) return Array.isArray(value) ? clone(value) : clone(fallback);
+    if (isRecord(fallback)) {
+      if (!isRecord(value)) return clone(fallback);
+      // 空对象是自由结构（如 vlm.compat）：整块接受用户的值，只在类型不对时回退。
+      if (Object.keys(fallback).length === 0) return clone(value);
+      const result = {};
+      for (const key of Object.keys(fallback)) {
+        result[key] = key in value ? coerceValue(fallback[key], value[key]) : clone(fallback[key]);
+      }
+      return result;
+    }
+    return value === void 0 ? fallback : value;
+  }
+  // 只保留默认配置里存在的键：旧版本遗留的裁切/切条/合并开关会被自动丢弃。
+  function sanitizeConfig(raw) {
+    const base = clone(DEFAULT_CONFIG);
+    if (!isRecord(raw)) return base;
+    const result = coerceValue(base, raw);
+    // 规整后的结构一定是当前 schema：版本号不能跟着外部备份走，否则下次启动又被判成旧格式。
+    result.version = DEFAULT_CONFIG.version;
+    return result;
   }
   // 校验并规整导出的配置备份；格式不符时返回 null。
   function parseConfigBackup(text) {
@@ -73,8 +97,7 @@
   function loadConfig() {
     const raw = readJson(STORAGE_KEYS.config, {});
     if (!isRecord(raw) || raw.version !== 1) return clone(DEFAULT_CONFIG);
-    // merge 只接受默认配置里存在的键，旧版本遗留的裁切/切条/合并开关会被自动丢弃。
-    const config = merge(DEFAULT_CONFIG, raw);
+    const config = sanitizeConfig(raw);
     const oldPipeline = isRecord(raw.pipeline) ? raw.pipeline : {};
     if (Object.prototype.hasOwnProperty.call(oldPipeline, "disableThinking") && !Object.prototype.hasOwnProperty.call(oldPipeline, "thinkingMode")) {
       config.pipeline.thinkingMode = normalizeThinkingMode(oldPipeline.disableThinking);
@@ -106,7 +129,8 @@
     return errors;
   }
   function resetConfig() {
-    saveConfig(DEFAULT_CONFIG);
+    // 给副本而不是常量引用：后续任何就地修改都不能污染 DEFAULT_CONFIG。
+    saveConfig(clone(DEFAULT_CONFIG));
   }
   function clearAllData() {
     removeKey(STORAGE_KEYS.config);

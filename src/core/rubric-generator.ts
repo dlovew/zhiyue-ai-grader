@@ -99,14 +99,15 @@
       "7. 常见失分写进扣分/不给分：因果倒置、区域错位、只答现象不答成因、漏限制条件（季节/方位/尺度）、只答单方面、术语错误。",
       "8. 多小问按小问分节，每小问分值之和等于该小问满分；题目没给各小问分值时按总分平均分配并注明。"
     ];
+    // 续编号：三条可选项可能同时命中，硬编码 "9." 会出现两条同号，模型只执行其中一条。
     if (/综合|材料/.test(value)) {
-      lines.push("9. 综合/材料题先提取材料中的文字与图表信息，再对应地理原理；每个采分点注明「材料依据 + 原理 + 结论」，缺材料依据的按半额。");
+      lines.push(`${lines.length + 1}. 综合/材料题先提取材料中的文字与图表信息，再对应地理原理；每个采分点注明「材料依据 + 原理 + 结论」，缺材料依据的按半额。`);
     }
     if (/读图/.test(value)) {
-      lines.push("9. 读图题按「方位/分布/变化/数值」分层描述；判读错位、漏图例或漏单位的该点不得分。");
+      lines.push(`${lines.length + 1}. 读图题按「方位/分布/变化/数值」分层描述；判读错位、漏图例或漏单位的该点不得分。`);
     }
     if (/是否|赞同|反对|建议|措施|理由|谈谈|看法/.test(text)) {
-      lines.push("9. 开放性设问先明确观点（1 分），再给至少两条结合本题区域的论据（每条 1–2 分）；只表态不给论据不得分；合理即可。");
+      lines.push(`${lines.length + 1}. 开放性设问先明确观点（1 分），再给至少两条结合本题区域的论据（每条 1–2 分）；只表态不给论据不得分；合理即可。`);
     }
     return lines.join("\n");
   }
@@ -175,8 +176,37 @@
 
   function cleanRubricText(text) {
     let value = String(text || "").trim();
-    value = value.replace(/^```[a-zA-Z]*\s*/, "").replace(/\s*```$/, "");
+    // 围栏前可能有「好的，以下是评分标准：」这类开场白：取第一段与最后一段围栏之间的内容，
+    // 否则整段 Markdown 围栏会被原样塞进批改提示词。
+    const first = value.indexOf("```");
+    const last = value.lastIndexOf("```");
+    if (first >= 0 && last > first) {
+      value = value.slice(first + 3, last).replace(/^[A-Za-z0-9_-]*[ \t]*\r?\n?/, "").trim();
+    } else {
+      value = value.replace(/^```[a-zA-Z]*\s*/, "").replace(/\s*```$/, "").trim();
+    }
     return value.trim();
+  }
+  // 粗略核对「各得分点分值之和 = 满分」：只统计以「N 分」结尾的独立得分点行，
+  // 跳过区间写法（1–2 分）与满分/合计行，避免误报干扰老师。
+  function rubricScoreSumWarning(text, maxScore) {
+    if (!(Number(maxScore) > 0)) return "";
+    const lines = String(text || "").split(/\r?\n/);
+    let sum = 0;
+    let points = 0;
+    for (const line of lines) {
+      const value = line.trim();
+      if (!value || /满分|总分|合计|小计|分值之和|任答|言之有理/.test(value)) continue;
+      if (/\d\s*[—–~至-]\s*\d/.test(value)) continue;
+      const match = value.match(/[（(]?\s*(\d+(?:\.\d+)?)\s*分\s*[）)]?\s*$/);
+      if (!match) continue;
+      sum += Number(match[1]);
+      points += 1;
+    }
+    if (points < 2) return "";
+    const total = Math.round(sum * 100) / 100;
+    if (Math.abs(total - Number(maxScore)) < 0.01) return "";
+    return `\u3010\u9700\u6838\u5BF9\u3011\u5404\u5F97\u5206\u70B9\u5206\u503C\u5408\u8BA1 ${total} \u5206\uFF0C\u4E0E\u6EE1\u5206 ${Number(maxScore)} \u5206\u4E0D\u4E00\u81F4\uFF08\u672C\u9898 ${points} \u4E2A\u5F97\u5206\u70B9\uFF09\uFF0C\u8BF7\u5148\u6838\u5BF9\u518D\u4F7F\u7528\u3002`;
   }
 
   async function generateRubric(payload, service, rateLimiter, imageConfig) {
@@ -199,6 +229,10 @@
         if (image?.dataUrl) prepared.push(image);
       } catch { /* \u56FE\u7247\u5904\u7406\u5931\u8D25\u5219\u8DF3\u8FC7 */ }
     }
+    // 缺图时提示词会退回「请根据题目推断」，等于让模型编标准答案：必须拦下而不是静默降级。
+    if (prepared.length < rawImages.length) {
+      throw new Error(`\u6709 ${rawImages.length - prepared.length} \u5F20\u6807\u51C6\u7B54\u6848\u56FE\u7247\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u751F\u6210\uFF1A\u7F3A\u56FE\u4F1A\u8BA9\u6A21\u578B\u51ED\u7A7A\u63A8\u65AD\u6807\u51C6\uFF0C\u8BF7\u91CD\u8BD5\u6216\u6539\u586B\u6587\u5B57\u6807\u51C6\u7B54\u6848`);
+    }
     const prompt = buildRubricPrompt({ subject, questionType, question, answerText, maxScore, hasImages: prepared.length > 0 });
     const content = [{ type: "text", text: prompt }];
     for (const image of prepared) {
@@ -208,11 +242,20 @@
       { role: "system", content: "\u4F60\u662F\u7ECF\u9A8C\u4E30\u5BCC\u7684\u547D\u9898\u4E0E\u9605\u5377\u4E13\u5BB6\uFF0C\u64C5\u957F\u628A\u5B66\u6821\u6807\u51C6\u7B54\u6848\u6574\u7406\u6210\u7ED3\u6784\u6E05\u6670\u3001\u53EF\u5224\u5B9A\u3001\u53EF\u76F4\u63A5\u7528\u4E8E AI \u9605\u5377\u7684\u8BC4\u5206\u6807\u51C6\u3002\u5BF9\u4E8E\u6309\u70B9\u7ED9\u5206\u9898\uFF0C\u53EA\u5217\u5F97\u5206\u70B9\uFF0C\u7B54\u4E0D\u5230\u70B9\u4E0D\u7ED9\u5206\uFF0C\u7EDD\u4E0D\u8BBE\u7F6E\u5012\u6263\u89C4\u5219\u3002" },
       { role: "user", content }
     ];
+    // 给输出一个上限，挡住模型絮叨的长尾费用；截断必须报错，半份标准粘进批改上下文比不生成更糟。
+    let truncated = false;
     const raw = await chatCompletion(service, messages, {
       rateLimiter,
       timeoutMs: 9e4,
+      maxTokens: 2000,
       estimatedTokens: estimateTokens(prompt, prepared.length),
-      temperature: 0.3
+      temperature: 0.3,
+      onTruncated: () => {
+        truncated = true;
+      }
     });
-    return cleanRubricText(raw);
+    if (truncated) throw new Error("\u8BC4\u5206\u6807\u51C6\u751F\u6210\u88AB\u957F\u5EA6\u4E0A\u9650\u622A\u65AD\uFF0C\u8BF7\u7F29\u77ED\u8F93\u5165\u540E\u91CD\u8BD5");
+    const cleaned = cleanRubricText(raw);
+    // 警告与正文分开返回：警告只用于界面提示，绝不能跟着标准一起填进批改上下文。
+    return { text: cleaned, warning: rubricScoreSumWarning(cleaned, maxScore) };
   }

@@ -448,7 +448,7 @@
           return;
         }
         if (action === "gen-apply") {
-          const result = this.shadow.querySelector('[data-gen="result"]')?.value || "";
+          const result = this.genRubricText();
           if (!result.trim()) return this.toast("\u8BF7\u5148\u751F\u6210\u8BC4\u5206\u6807\u51C6");
           const genValue = (key) => String(this.shadow.querySelector(`[data-gen="${key}"]`)?.value ?? "").trim();
           const question = genValue("question");
@@ -488,7 +488,7 @@
           return;
         }
         if (action === "gen-copy") {
-          const result = this.shadow.querySelector('[data-gen="result"]')?.value || "";
+          const result = this.genRubricText();
           if (!result.trim()) return this.toast("\u8BF7\u5148\u751F\u6210\u8BC4\u5206\u6807\u51C6");
           void navigator.clipboard?.writeText(result).then(
             () => this.toast("\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F"),
@@ -549,9 +549,12 @@
           this.callbacks.onSave(this.getDraft());
           this.toast("\u914D\u7F6E\u5DF2\u4FDD\u5B58");
         } else if (action === "reset") {
+          // 破坏性操作必须二次确认：这两个按钮以前点一下就清空接口地址与 API Key。
+          if (!window.confirm("\u6062\u590D\u9ED8\u8BA4\u4F1A\u6E05\u7A7A\u63A5\u53E3\u5730\u5740\u3001API Key \u4E0E\u56FE\u7247\u53C2\u6570\uFF0C\u786E\u5B9A\u7EE7\u7EED\uFF1F")) return;
           this.callbacks.onReset();
           this.toast("\u5DF2\u6062\u590D\u9ED8\u8BA4\u503C\uFF0C\u8BF7\u91CD\u65B0\u586B\u5199\u63A5\u53E3\u4FE1\u606F");
         } else if (action === "clear") {
+          if (!window.confirm("\u5C06\u5220\u9664\u5386\u53F2\u3001\u7F13\u5B58\u3001\u6807\u51C6\u5E93\u4E0E\u5168\u90E8\u914D\u7F6E\uFF0C\u4E14\u65E0\u6CD5\u6062\u590D\u3002\u786E\u5B9A\u6E05\u7A7A\uFF1F")) return;
           this.callbacks.onClear();
           this.toast("\u5DF2\u6E05\u7A7A\u5168\u90E8\u6570\u636E");
         }
@@ -819,6 +822,14 @@
       const thumbs = this.shadow.querySelector("[data-gen-thumbs]");
       if (thumbs) thumbs.textContent = `\u5DF2\u9009 ${this.rubricImages.length} \u5F20\u56FE\u7247`;
     }
+    // 填入/复制时统一剔掉「需核对」警告行：即使老师手工粘过，也不能让它进入批改提示词。
+    genRubricText() {
+      return String(this.shadow.querySelector('[data-gen="result"]')?.value || "")
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*\u3010\u9700\u6838\u5BF9\u3011/.test(line))
+        .join("\n")
+        .trim();
+    }
     async generateRubric() {
       const draft = this.getDraft();
       const status = this.shadow.querySelector('[data-status="gen"]');
@@ -845,10 +856,18 @@
       if (button) button.disabled = true;
       try {
         const result = await this.callbacks.onGenerateRubric(draft, payload);
+        // 兼容旧返回：字符串只当正文；返回 { text, warning } 时警告只用于提示，不写进标准。
+        const text = typeof result === "string" ? result : String(result?.text || "");
+        const warning = typeof result === "string" ? "" : String(result?.warning || "");
         const resultField = this.shadow.querySelector('[data-gen="result"]');
-        if (resultField) resultField.value = result;
-        setStatus("\u751F\u6210\u5B8C\u6210", "ok");
-        this.toast("\u751F\u6210\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u5E76\u5FAE\u8C03");
+        if (resultField) resultField.value = text;
+        if (warning) {
+          setStatus("\u751F\u6210\u5B8C\u6210\uFF0C\u4F46\u9700\u6838\u5BF9\u5206\u503C", "warn");
+          this.toast(warning.slice(0, 120));
+        } else {
+          setStatus("\u751F\u6210\u5B8C\u6210", "ok");
+          this.toast("\u751F\u6210\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u5E76\u5FAE\u8C03");
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "\u751F\u6210\u5931\u8D25";
         const detail = error?.configSummary ? ` | ${error.configSummary}` : "";
@@ -923,7 +942,18 @@
       this.shadow.querySelectorAll("[data-field]").forEach((element) => {
         const path = element.dataset.field;
         if (!path) return;
-        const value = element instanceof HTMLInputElement && element.type === "checkbox" ? element.checked : element instanceof HTMLInputElement && element.type === "number" ? Number(element.value) : element.value;
+        let value;
+        if (element instanceof HTMLInputElement && element.type === "checkbox") {
+          value = element.checked;
+        } else if (element instanceof HTMLInputElement && element.type === "number") {
+          // 清空数字框不能写成 0：缓存天数写 0 等于静默关掉缓存，TPM 写 0 等于拒绝所有请求。
+          if (String(element.value).trim() === "") return;
+          const number = Number(element.value);
+          if (!Number.isFinite(number)) return;
+          value = number;
+        } else {
+          value = element.value;
+        }
         setPath(draft, path, value);
       });
       return draft;

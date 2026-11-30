@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
-// @version      1.3.11
+// @version      1.4.0
 // @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
@@ -9,6 +9,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @connect      zhixue-sc.oss-cn-hangzhou.aliyuncs.com
@@ -18,12 +19,14 @@
 // ==/UserScript==
 "use strict";
 (() => {
-var ZYGR_VERSION = "1.3.11";
+var ZYGR_VERSION = "1.4.0";
   // src/adapters/zhixue.ts
   var SELECTORS = {
     answerImage: 'div[name="topicImg"] img',
     answerImageNew: ".enhance-definition-bright",
     scoreInput: 'input[type="number"]',
+    // 兜底只在已知打分容器里找：容器页的分页框、搜索框也是数字框，误填会把分数写错地方。
+    scoreInputNarrow: '#containter_topicTxt input[type="number"], #txt_marking_all',
     scorePlaceholder: 'input[placeholder*="\u5206"]',
     topicInputs: "#containter_topicTxt input[name='topicTxt']",
     topicInputsNew: 'input[name="topicTxt"]',
@@ -274,6 +277,24 @@ var ZYGR_VERSION = "1.3.11";
     const values = [Number(element.getAttribute("score")), Number(element.placeholder?.match(/满分\s*(\d+(?:\.\d+)?)/)?.[1])];
     return values.find((value) => Number.isFinite(value) && value > 0) ?? 0;
   }
+  // 分页、搜索框也是数字框：兜底时排除这些区域，避免把分数写进翻页框。
+  var AUXILIARY_INPUT_AREA = '.ant-pagination, .pagination, .pager, [class*="pagination"], [class*="search"], nav, header';
+  function isAuxiliaryInput(element) {
+    try {
+      return Boolean(element.closest(AUXILIARY_INPUT_AREA));
+    } catch {
+      return false;
+    }
+  }
+  // 通用数字框兜底：只在「看起来是阅卷页」时使用——有提交按钮，或已有题号/作答图容器。
+  // 首份卷加载早期提交按钮还没渲染、但题号容器已出现时仍能读题；容器页只有分页框，不会被误认。
+  function fallbackScoreInput(root) {
+    const looksLikeMarking = hasSubmitButton(root) || Boolean(root.querySelector('#containter_topicTxt, #topicImgContent, div[name="topicImg"]'));
+    if (!looksLikeMarking) return null;
+    const candidates = Array.from(root.querySelectorAll(SELECTORS.scoreInput))
+      .filter((element) => visible(element) && !isAuxiliaryInput(element));
+    return candidates[0] || null;
+  }
   function getScoreInputs(doc) {
     const root = doc ?? getMarkingRoot() ?? mainDoc();
     const oldSubs = Array.from(root.querySelectorAll(SELECTORS.topicInputs)).filter(visible);
@@ -294,7 +315,11 @@ var ZYGR_VERSION = "1.3.11";
         index
       }));
     }
-    const total = root.querySelector(SELECTORS.scorePlaceholder) ?? root.querySelector(SELECTORS.scoreInput) ?? root.querySelector(SELECTORS.totalInput);
+    // 顺序：已知容器里的数字框 → 任意数字框（仅当该根节点确实有提交按钮，排除容器页）。
+    const total = root.querySelector(SELECTORS.scorePlaceholder)
+      ?? root.querySelector(SELECTORS.scoreInputNarrow)
+      ?? root.querySelector(SELECTORS.totalInput)
+      ?? fallbackScoreInput(root);
     if (!total || !visible(total)) return [];
     return [{ element: total, label: "\u603B\u5206", maxScore: scoreMaximum(total), index: 0 }];
   }
@@ -366,9 +391,16 @@ var ZYGR_VERSION = "1.3.11";
   function markHookActive() {
     commitFeed.active = true;
   }
+  // 提交回执三态：成功 / 明确失败 / 无法识别。无法识别时不能当「平台拒绝」，
+  // 否则 result:"ok"、success:1 这类成功回执会被误报成失败，诱发老师重复提交。
   function pushCommitSignal(result) {
     commitFeed.active = true;
-    commitFeed.last = { ok: String(result || "").toLowerCase() === "success", result: String(result || ""), at: Date.now() };
+    const text = String(result || "").trim();
+    const lower = text.toLowerCase();
+    const ok = lower === "success" || lower === "ok" || lower === "true" || lower === "1";
+    const failed = lower === "fail" || lower === "failed" || lower === "failure"
+      || lower === "error" || lower === "false" || lower === "-1";
+    commitFeed.last = { ok, failed, unknown: !ok && !failed, result: text, at: Date.now() };
   }
   function resetCommitSignal() {
     commitFeed.last = null;
@@ -401,15 +433,20 @@ var ZYGR_VERSION = "1.3.11";
         return { ok: false, error: `\u7B2C ${i + 1} \u4E2A\u5206\u6570\u4E0D\u662F\u6709\u6548\u6570\u5B57` };
       }
     }
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    if (!setter) return { ok: false, error: "\u6253\u5206\u6846\u4E0D\u53EF\u5199" };
     for (let i = 0; i < inputs.length; i += 1) {
       const input = inputs[i].element;
       const target = Math.round(Number(scores[i]) * 10) / 10;
+      // iframe / shadow root 里的 input 属于另一个 realm：setter 与 Event 必须取自它自己的 window，
+      // 用顶层 window 的构造器会让部分框架的 form 同步不触发。
+      const view = input.ownerDocument?.defaultView || null;
+      const proto = (view?.HTMLInputElement || HTMLInputElement).prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (!setter) return { ok: false, error: "\u6253\u5206\u6846\u4E0D\u53EF\u5199" };
+      const EventCtor = view?.Event || Event;
       setter.call(input, String(target));
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-      input.dispatchEvent(new Event("blur", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("input", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("change", { bubbles: true }));
+      input.dispatchEvent(new EventCtor("blur", { bubbles: true }));
       // 回读校验：值不一致说明页面拒收或被其它脚本覆盖，必须中止。
       if (String(input.value).trim() === "" || Number(input.value) !== target) {
         return { ok: false, error: `\u7B2C ${i + 1} \u4E2A\u6253\u5206\u6846\u56DE\u8BFB\u4E0D\u4E00\u81F4\uFF08\u671F\u671B ${target}\uFF0C\u5B9E\u9645 ${input.value}\uFF09` };
@@ -471,6 +508,8 @@ var ZYGR_VERSION = "1.3.11";
   async function waitForNextPaper(oldIdentity, oldScan = "", timeout = 25e3) {
     if (!oldIdentity && !oldScan) return false;
     const startedAt = Date.now();
+    // 隐藏标签页时暂停倒计时，但仍要有墙钟硬上限：一直隐藏不能每 200ms 无限循环。
+    const hardDeadline = startedAt + Math.max(timeout * 4, 12e4);
     // 主判据（scanRecordId 变化）只在前 8 秒内生效：接口没反应就退回图片判定。
     const scanWindow = 8e3;
     let remaining = timeout;
@@ -479,6 +518,7 @@ var ZYGR_VERSION = "1.3.11";
     let stable = 0;
     while (remaining > 0) {
       const now = Date.now();
+      if (now > hardDeadline) return false;
       const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
       // 页面不可见（切到其它标签页/最小化）时暂停倒计时，避免切走一会儿就判定换卷失败。
       if (!hidden) remaining -= now - lastTick;
@@ -616,7 +656,16 @@ function handleHookResponse(url, payload) {
   if (HOOK_COMMIT.test(url)) {
     const result = hookField(body, "result");
     const success = hookField(body, "success");
-    pushCommitSignal(typeof result === "string" ? result : success === true ? "success" : "");
+    const code = hookField(body, "code");
+    // 平台不同版本用 result / success / code 三种写法：统一归一成「成功 / 失败 / 无法识别」。
+    const signal = typeof result === "string" && result.trim()
+      ? result
+      : success === true || success === 1 || success === "1"
+        ? "success"
+        : code !== null && code !== "" && Number(code) === 0
+          ? "success"
+          : "";
+    pushCommitSignal(signal);
     return true;
   }
   // preLoad 的地址里也含 scanrecorddetail，必须先判 next。
@@ -716,7 +765,7 @@ function freshAnswerImages() {
   const urls = [];
   hookUrlsFrom(hookState.current?.topicImageIds, urls);
   if (urls.length === 0) hookUrlsFrom(hookState.current?.paperImgIds, urls);
-  if (urls.length === 0) hookUrlsFrom(hookState.next?.topicImageIds, urls);
+  // 绝不能用 next（preLoad 的下一份卷）兜底：那会把下一位学生的作答图当作当前卷评分。
   return [...new Set(urls)];
 }
 // 进度：markingCount 是已批份数，teacherTodo 是当前小题任务量（真机字段）。
@@ -968,9 +1017,15 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     const page = await jumpFetchMarkedPage(win, origin, markingPaperId, topicNumStr, 0);
     let hit = userCode ? page.list.find((item) => item && String(item.userCode) === userCode) : null;
     let inferred = false;
+    // 学号缺失才按分数猜，且只在「唯一命中」时采用：多条同分无法区分，猜错就是别人的卷子。
     if (!hit && Number.isFinite(Number(expectedScore))) {
-      hit = page.list.slice(0, 3).find((item) => item && item.id && Math.abs(Number(item.totalScore) - Number(expectedScore)) < 0.05) || null;
-      inferred = Boolean(hit);
+      const candidates = page.list
+        .slice(0, 3)
+        .filter((item) => item && item.id && Math.abs(Number(item.totalScore) - Number(expectedScore)) < 0.05);
+      if (candidates.length === 1) {
+        hit = candidates[0];
+        inferred = true;
+      }
     }
     if (!hit) return null;
     const resolvedUser = String(hit.userCode || userCode || "");
@@ -1015,6 +1070,11 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
   }
   function removeKey(key) {
     try {
+      // 真删除：只写空串会留下一个空键，既占配额，「清空全部数据」也名不副实。
+      if (typeof GM_deleteValue === "function") {
+        GM_deleteValue(key);
+        return;
+      }
       GM_setValue(key, "");
     } catch {
       console.warn("[\u667A\u9605\u6279\u6539\u52A9\u624B] \u6570\u636E\u6E05\u7406\u5931\u8D25");
@@ -1064,18 +1124,42 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
   function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
-  function merge(base, patch) {
-    if (!isRecord(patch) || !isRecord(base)) return base;
-    const result = { ...base };
-    for (const [key, value] of Object.entries(patch)) {
-      if (!(key in result)) continue;
-      const current = result[key];
-      result[key] = isRecord(current) && isRecord(value) ? merge(current, value) : value;
-    }
-    return result;
-  }
   function clone(value) {
     return JSON.parse(JSON.stringify(value));
+  }
+  // 按默认值的类型规整外部输入：字符串只收字符串、数字只收有限数、嵌套对象递归兜底。
+  // 导入的备份或损坏的本地数据不能把默认配置覆盖成 null / 数字，否则 validateConfig 会抛错、脚本起不来。
+  function coerceValue(fallback, value) {
+    if (typeof fallback === "number") {
+      // null / 布尔 / 空串都不该变成 0：清空一个数字项应回退默认值，而不是把上限调成 0。
+      if (typeof value !== "number" && typeof value !== "string") return fallback;
+      if (String(value).trim() === "") return fallback;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : fallback;
+    }
+    if (typeof fallback === "boolean") return typeof value === "boolean" ? value : fallback;
+    if (typeof fallback === "string") return typeof value === "string" ? value : fallback;
+    if (Array.isArray(fallback)) return Array.isArray(value) ? clone(value) : clone(fallback);
+    if (isRecord(fallback)) {
+      if (!isRecord(value)) return clone(fallback);
+      // 空对象是自由结构（如 vlm.compat）：整块接受用户的值，只在类型不对时回退。
+      if (Object.keys(fallback).length === 0) return clone(value);
+      const result = {};
+      for (const key of Object.keys(fallback)) {
+        result[key] = key in value ? coerceValue(fallback[key], value[key]) : clone(fallback[key]);
+      }
+      return result;
+    }
+    return value === void 0 ? fallback : value;
+  }
+  // 只保留默认配置里存在的键：旧版本遗留的裁切/切条/合并开关会被自动丢弃。
+  function sanitizeConfig(raw) {
+    const base = clone(DEFAULT_CONFIG);
+    if (!isRecord(raw)) return base;
+    const result = coerceValue(base, raw);
+    // 规整后的结构一定是当前 schema：版本号不能跟着外部备份走，否则下次启动又被判成旧格式。
+    result.version = DEFAULT_CONFIG.version;
+    return result;
   }
   // 校验并规整导出的配置备份；格式不符时返回 null。
   function parseConfigBackup(text) {
@@ -1096,8 +1180,7 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
   function loadConfig() {
     const raw = readJson(STORAGE_KEYS.config, {});
     if (!isRecord(raw) || raw.version !== 1) return clone(DEFAULT_CONFIG);
-    // merge 只接受默认配置里存在的键，旧版本遗留的裁切/切条/合并开关会被自动丢弃。
-    const config = merge(DEFAULT_CONFIG, raw);
+    const config = sanitizeConfig(raw);
     const oldPipeline = isRecord(raw.pipeline) ? raw.pipeline : {};
     if (Object.prototype.hasOwnProperty.call(oldPipeline, "disableThinking") && !Object.prototype.hasOwnProperty.call(oldPipeline, "thinkingMode")) {
       config.pipeline.thinkingMode = normalizeThinkingMode(oldPipeline.disableThinking);
@@ -1129,7 +1212,8 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     return errors;
   }
   function resetConfig() {
-    saveConfig(DEFAULT_CONFIG);
+    // 给副本而不是常量引用：后续任何就地修改都不能污染 DEFAULT_CONFIG。
+    saveConfig(clone(DEFAULT_CONFIG));
   }
   function clearAllData() {
     removeKey(STORAGE_KEYS.config);
@@ -1238,10 +1322,15 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
       if (key !== slot) migrated = true;
       if (!key || !isRecord(entry)) {
         migrated = true;
+        // 坏记录会被丢弃并落盘：留一条日志，别让数据静默消失。
+        console.warn("[\u667A\u9605\u6279\u6539\u52A9\u624B] \u8BC4\u5206\u6807\u51C6\u5E93\u91CC\u6709\u65E0\u6CD5\u8BC6\u522B\u7684\u8BB0\u5F55\uFF0C\u5DF2\u4E22\u5F03\uFF1A", slot);
         return;
       }
       const previous = normalized[key];
-      if (!previous || (Number(entry.updatedAt) || 0) > (Number(previous.updatedAt) || 0)) normalized[key] = entry;
+      const prevAt = Number(previous?.updatedAt) || 0;
+      const nextAt = Number(entry.updatedAt) || 0;
+      // 时间相同（旧数据都没有 updatedAt）时优先保留本来就是接口口径的那条，结果才可复现。
+      if (!previous || nextAt > prevAt || (nextAt === prevAt && slot === key)) normalized[key] = entry;
     });
     if (migrated) saveRubricLibrary(normalized);
     return normalized;
@@ -1259,7 +1348,11 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     const split = key.indexOf("|");
     if (split < 0 || key.slice(0, split) !== "paper") return null;
     const topic = key.slice(split + 1);
-    const matches = Object.keys(library).filter((item) => item.endsWith(`|${topic}`));
+    // 只在「题号段完全相同」的槽位里找，用 endsWith 做子串匹配会串到别的题目上。
+    const matches = Object.keys(library).filter((item) => {
+      const index = item.indexOf("|");
+      return index > 0 && item.slice(index + 1) === topic;
+    });
     return matches.length === 1 ? library[matches[0]] : null;
   }
   function putRubricPreset(slot, context) {
@@ -1343,7 +1436,7 @@ function makeGradeCacheKey(input) {
   return `grade:v2:${hashString(payload)}:${input.promptVersion}`;
 }
 // 入库前去冗余：模型原文（raw）与 cacheKey 只在当前会话需要，存进缓存会白占配额。
-var CACHE_RESULT_FIELDS = ["status", "score", "subScores", "reason", "confidence", "maxScore", "pipeline", "needsReview", "reviewReasons", "model", "createdAt"];
+var CACHE_RESULT_FIELDS = ["status", "score", "subScores", "reason", "confidence", "maxScore", "pipeline", "needsReview", "reviewReasons", "model", "createdAt", "truncated", "scoreUncertain", "scoreAdjusted", "thinkingForced"];
 function compactCacheResult(result) {
   if (!isRecord(result)) return result;
   const compact = {};
@@ -1439,7 +1532,9 @@ function modelCacheEverHit(platform, model) {
 
 var CacheStore = class {
   constructor(ttlDays, maxEntries = 2000, options = {}) {
-    this.ttlDays = ttlDays;
+    // 填 0 / 负数会让 limit=0，每次 set 都立刻把刚写入的条目删光（缓存等于静默关闭）。
+    const days = Number(ttlDays);
+    this.ttlDays = days > 0 ? Math.min(days, 3650) : (ttlDays === void 0 || ttlDays === null ? 30 : 1);
     this.maxEntries = Math.max(50, Math.min(2e4, Number(maxEntries) || 2000));
     this.onStorageError = typeof options?.onStorageError === "function" ? options.onStorageError : null;
     const raw = readJson(STORAGE_KEYS.cache, {});
@@ -1447,6 +1542,8 @@ var CacheStore = class {
     this.dirty = false;
     this.timer = 0;
     this.warned = false;
+    this.pruneAt = Date.now();
+    this.writeFailures = 0;
     this.prune();
   }
   // 只淘汰一批（10%），避免每次写入都对全表排序；返回是否有变化。
@@ -1473,11 +1570,21 @@ var CacheStore = class {
   get(key) {
     const envelope = this.data[key];
     if (!isRecord(envelope)) return void 0;
+    // 页面长时间开着时也会跨过 TTL：读取同样要校验，不能只靠写入时清理。
+    if (Date.now() - Number(envelope.savedAt || 0) > this.ttlDays * 864e5) {
+      delete this.data[key];
+      this.scheduleWrite();
+      return void 0;
+    }
     return envelope.data;
   }
   set(key, data) {
     this.data[key] = { v: 2, savedAt: Date.now(), data: compactCacheResult(data) };
-    this.prune();
+    // 全表扫描不必每份卷都做：超量或过了清理窗口时再扫一次。
+    if (this.size() > this.maxEntries || Date.now() - this.pruneAt > 6e4) {
+      this.prune();
+      this.pruneAt = Date.now();
+    }
     this.scheduleWrite();
   }
   // 批改是连续的高频操作，逐条写盘会让每次批改都序列化整张缓存表；
@@ -1499,11 +1606,19 @@ var CacheStore = class {
     const ok = writeJson(STORAGE_KEYS.cache, this.data);
     if (ok) {
       this.dirty = false;
+      this.writeFailures = 0;
       return true;
     }
     if (!this.warned) {
       this.warned = true;
       this.onStorageError?.();
+    }
+    // 配额满或存储被锁时退避重试几次：只置 dirty 会让最后几份结果在关页时彻底丢失。
+    this.writeFailures += 1;
+    if (this.writeFailures <= 3) {
+      window.setTimeout(() => {
+        if (this.dirty) this.flush();
+      }, 3000 * this.writeFailures);
     }
     return false;
   }
@@ -1523,8 +1638,13 @@ var CacheStore = class {
 // src/core/submit.ts
 // 提交结果判定：接口观察器可用时以平台回执为准；没有观察能力时退回「点过即提交」的旧行为，
 // 保证观察器没装上、接口改版或 iframe 跨域时不会把整条提交链路卡死。
-function judgeSubmit(hookActive2, signal, paperChanged = false) {
-  if (!hookActive2) return { ok: true, confirmed: false, reason: "", inferred: false };
+// 什么时候还要再探一次「卷子换没换」：没拿到回执、或回执认不出来时。
+// 有明确失败回执时不看换卷（换卷可能是老师自己点「回评下一份」造成的）。
+function shouldProbePaperChange(signal) {
+  return !signal || signal.unknown === true;
+}
+function judgeSubmit(hookActive, signal, paperChanged = false) {
+  if (!hookActive) return { ok: true, confirmed: false, reason: "", inferred: false };
   // 观察器活着但没等到 commitTopic 回执：先看卷子有没有真的换，再决定要不要报错。
   if (!signal) {
     // 回执被别的请求挤掉、或平台改成分步上报时很常见；此时卷子已经换了，说明分数确实落库。
@@ -1537,6 +1657,17 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     };
   }
   if (signal.ok === true) return { ok: true, confirmed: true, reason: "", inferred: false };
+  // 回执格式认不出来（result:"ok"、code:0、success:1 之外的写法）：按「未确认」处理，
+  // 再用换卷推断；只有平台明确说失败时才报拒绝，避免成功提交被误报成失败引发重复提交。
+  if (signal.unknown || (signal.ok !== false && signal.failed !== true)) {
+    if (paperChanged) return { ok: true, confirmed: false, reason: "", inferred: true };
+    return {
+      ok: false,
+      confirmed: false,
+      inferred: false,
+      reason: `\u5E73\u53F0\u56DE\u6267\u65E0\u6CD5\u8BC6\u522B\uFF08${signal.result || "\u7A7A"}\uFF09\uFF0C\u8BF7\u786E\u8BA4\u5206\u6570\u662F\u5426\u5DF2\u63D0\u4EA4\u540E\u518D\u64CD\u4F5C`
+    };
+  }
   // 平台明确拒绝时不看换卷：换卷可能是老师自己点「回评下一份」造成的，不能拿它掩盖失败。
   return {
     ok: false,
@@ -1557,8 +1688,41 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   function clearHistory() {
     removeKey(STORAGE_KEYS.history);
   }
+  // 旧版本写进过 result: null 或缺数组字段的记录：导出前统一补齐，
+  // 否则 subScoreText / reviewReasons.join 会直接抛错，用户只看到「点了没反应」。
+  function normalizeHistoryEntry(entry) {
+    if (!entry || typeof entry !== "object" || !entry.question) return null;
+    const result = entry.result && typeof entry.result === "object" ? entry.result : null;
+    const missing = !result;
+    const usage = result && result.usage && typeof result.usage === "object" ? result.usage : null;
+    const reviewReasons = Array.isArray(result?.reviewReasons) && result.reviewReasons.length > 0
+      ? result.reviewReasons
+      : (missing ? ["\u5206\u6570\u4E22\u5931"] : []);
+    return {
+      ...entry,
+      result: {
+        ...(result || {}),
+        status: result?.status || "unknown",
+        score: Number(result?.score) || 0,
+        maxScore: Number(result?.maxScore) || Number(entry.question.maxScore) || 0,
+        pipeline: result?.pipeline || "-",
+        model: result?.model || "-",
+        reason: result?.reason || (missing ? "\u8FD9\u6761\u8BB0\u5F55\u7684\u5206\u6570\u4E22\u5931\u4E86\uFF0C\u5EFA\u8BAE\u91CD\u65B0\u6279\u6539" : ""),
+        needsReview: missing ? true : Boolean(result?.needsReview),
+        subScores: Array.isArray(result?.subScores) ? result.subScores : [],
+        reviewReasons,
+        elapsedMs: Number(result?.elapsedMs) || 0,
+        usage
+      }
+    };
+  }
+  function normalizeHistoryForExport(entries) {
+    return (Array.isArray(entries) ? entries : []).map(normalizeHistoryEntry).filter(Boolean);
+  }
   function csvCell(value) {
-    const text = value === void 0 || value === null ? "" : String(value);
+    let text = value === void 0 || value === null ? "" : String(value);
+    // 防公式注入：评语等字段来自模型输出，Excel 会把 = + - @ 开头的单元格当公式执行。
+    if (/^[=+\-@\t\r\n]/.test(text)) text = `'${text}`;
     return `"${text.replace(/"/g, '""')}"`;
   }
   function subScoreText(entry) {
@@ -1622,6 +1786,7 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     };
   }
   function toCsv(entries) {
+    const list = normalizeHistoryForExport(entries);
     const header = [
       "\u65F6\u95F4",
       "\u9898\u53F7",
@@ -1647,7 +1812,7 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
       "\u547D\u4E2D",
       "\u8017\u65F6\uFF08\u79D2\uFF09"
     ];
-    const rows = entries.map((entry) => {
+    const rows = list.map((entry) => {
       const usage = entryUsage(entry);
       const id = entryIdentity(entry);
       return [
@@ -1676,7 +1841,7 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
         entryElapsed(entry)
       ];
     });
-    const summary = summarizeEntries(entries);
+    const summary = summarizeEntries(list);
     // 末尾追加一行汇总：第 3～17 列是逐条字段，留空避免与逐条数据混读；只填合计列。
     const summaryRow = [
       "\u6C47\u603B",
@@ -1696,7 +1861,8 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
   function toHtml(entries) {
-    const rows = entries.map((entry) => {
+    const list = normalizeHistoryForExport(entries);
+    const rows = list.map((entry) => {
       const usage = entryUsage(entry);
       const identity = entryIdentity(entry);
       return `
@@ -1732,7 +1898,7 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   th{background:#eef2ff;color:#3730a3}tr:nth-child(even){background:#f8fafc}
   .zygr-summary{margin:0 0 14px;padding:10px 12px;border-radius:10px;background:#eef2ff;color:#3730a3;font-size:13px}
   </style></head><body><h1>\u667A\u9605\u6279\u6539\u52A9\u624B \xB7 \u5386\u53F2\u5BFC\u51FA</h1>
-  <p class="zygr-summary">${escapeHtml(summaryText(entries))}</p>
+  <p class="zygr-summary">${escapeHtml(summaryText(list))}</p>
   <table><thead><tr><th>\u65F6\u95F4</th><th>\u9898\u53F7</th><th>\u63A5\u53E3\u9898\u53F7</th><th>\u626B\u63CF\u8BB0\u5F55ID</th><th>\u5B66\u53F7</th><th>\u94FE\u8DEF</th><th>\u6A21\u578B</th><th>\u72B6\u6001</th><th>\u5F97\u5206</th><th>\u5C0F\u9898\u5206</th><th>\u4F9D\u636E</th><th>\u786E\u8BA4\u5206</th><th>\u590D\u6838</th><th>\u8F93\u5165 Token</th><th>\u524D\u7F00\u547D\u4E2D</th><th>\u8F93\u51FA Token</th><th>\u601D\u8003 Token</th><th>\u547D\u4E2D</th><th>\u8017\u65F6\uFF08\u79D2\uFF09</th><th>\u6807\u8BB0</th></tr></thead><tbody>${rows}</tbody></table>
   </body></html>`;
   }
@@ -1753,6 +1919,67 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     return `\u667A\u9605\u6279\u6539\u52A9\u624B-\u5386\u53F2-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.${extension}`;
   }
 
+// src/core/score-edit.ts
+// 改分状态机（纯函数，不碰 DOM、不碰存储）：
+//   只改小题 → 总分 = 小题合计（绝不按旧总分缩放）；
+//   只改总分 → 按当前小题比例分摊，小题全 0 时按满分比例分摊；
+//   两者都改 → 听最后一次编辑。
+// 旧实现无条件按总分重算，老师把某小题从 5 改成 7 后会被旧总分静默缩放回去。
+function applyScoreEdit(result, edits) {
+  if (typeof result !== "object" || result === null) return result;
+  if (typeof edits !== "object" || edits === null) return result;
+  if (edits.totalDirty !== true && edits.subDirty !== true) return result;
+  const next = {
+    ...result,
+    subScores: Array.isArray(result.subScores) ? result.subScores.map((item) => ({ ...item })) : []
+  };
+  const maxScore = Number(next.maxScore) || 999;
+  const subs = Array.isArray(edits.subScores) && edits.subScores.length === next.subScores.length
+    ? edits.subScores
+    : null;
+  if (subs) {
+    subs.forEach((value, index) => {
+      // 清空的输入框传 null：跳过而不是写 0。
+      if (!Number.isFinite(value)) return;
+      const max = Number(next.subScores[index].maxScore) || 999;
+      next.subScores[index].score = Math.min(Math.max(value, 0), max);
+    });
+  }
+  const totalEdited = edits.totalDirty === true && Number.isFinite(edits.total);
+  const subEdited = edits.subDirty === true && Boolean(subs);
+  if (totalEdited && (!subEdited || edits.lastEdited === "total")) {
+    const total = Math.min(Math.max(edits.total, 0), maxScore);
+    distributeScoreTotal(next, total);
+    next.score = total;
+  } else if (subEdited) {
+    next.score = Math.min(
+      next.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0),
+      maxScore
+    );
+  }
+  return next;
+}
+
+// 按当前小题比例把总分分摊下去；小题合计为 0 时按满分比例分，避免「改了总分、小题仍是 0」提交成 0 分。
+function distributeScoreTotal(result, total) {
+  const items = result.subScores || [];
+  if (items.length === 0) return;
+  const currentSum = items.reduce((sum, item) => sum + Number(item.score || 0), 0);
+  const maxSum = items.reduce((sum, item) => sum + (Number(item.maxScore) || 0), 0);
+  items.forEach((item) => {
+    const max = Number(item.maxScore) || 999;
+    const ratio = currentSum > 0
+      ? Number(item.score || 0) / currentSum
+      : (Number(item.maxScore) || 1) / (maxSum || items.length);
+    item.score = Math.min(Math.max(Math.round(ratio * total * 10) / 10, 0), max);
+  });
+  const newSum = items.reduce((sum, item) => sum + Number(item.score || 0), 0);
+  const diff = Math.round((total - newSum) * 10) / 10;
+  if (diff !== 0) {
+    const last = items[items.length - 1];
+    last.score = Math.min(Math.max(Math.round((Number(last.score || 0) + diff) * 10) / 10, 0), Number(last.maxScore) || 999);
+  }
+}
   // src/infra/platforms.ts
   // 历史遗留：自定义预设的 UI 已下线，这个键只留给「清空数据」擦除老版本残留。
   var PRESET_STORAGE_KEY = "zygr.presets.v1";
@@ -2233,12 +2460,11 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     });
   }
 
-  function estimateTokens(text, imageCount = 0) {
-    return Math.ceil(text.length / 2) + imageCount * 1e3;
-  }
-
   // 纯文本 token 估算：中日韩汉字、全角标点按 1 token，其余按 4 字符 1 token。
-  // 只给「缓存门槛」提示用，不参与限流预算，避免改变既有发送节奏。
+  // 中文占多数时 text.length/2 会低估约一倍，把 TPM 预算打穿，所以限流与缓存门槛共用这一套口径。
+  function estimateTokens(text, imageCount = 0) {
+    return estimateTextTokens(text) + imageCount * 1e3;
+  }
   function estimateTextTokens(text) {
     const value = String(text || "");
     let wide = 0;
@@ -2332,7 +2558,7 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
     const completion = Number(usage.completion_tokens ?? 0) || 0;
     const cached = Number(usage.prompt_cache_hit_tokens ?? details.cached_tokens ?? 0) || 0;
     const reasoning = Number(usage.completion_tokens_details?.reasoning_tokens ?? 0) || 0;
-    if (!prompt && !completion && !cached) return null;
+    if (!prompt && !completion && !cached && !reasoning) return null;
     return { prompt, completion, cached, reasoning };
   }
   async function chatCompletion(service, messages, options = {}) {
@@ -2369,7 +2595,13 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
         timeout: options.timeoutMs ?? 12e4
       });
       try {
-        const response = options.rateLimiter ? await options.rateLimiter.run(execute, options.estimatedTokens ?? 0) : await execute();
+        let rateSlot = null;
+        const response = options.rateLimiter
+          ? await options.rateLimiter.run((slot) => {
+            rateSlot = slot;
+            return execute();
+          }, options.estimatedTokens ?? 0)
+          : await execute();
         const body = parseJsonResponse(response.responseText);
         // 有些网关用 HTTP 200 返回错误体，必须显式识别，否则会被误报成「缺少文本内容」。
         if (body?.error && !extractContent(body)) {
@@ -2381,9 +2613,14 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
         }
         const content = extractContent(body);
         // usage 是响应自带字段，读取它不会产生任何额外 token。
+        const usage = extractUsage(body);
+        // 用真实用量回填本次请求的限流配额：只按估算预留，估高会白等、估低会打穿 TPM。
+        if (rateSlot && usage && Number(usage.prompt) > 0) {
+          rateSlot.value = Number(usage.prompt) + Number(usage.completion || 0);
+        }
         if (typeof options.onUsage === "function") {
           try {
-            options.onUsage(extractUsage(body));
+            options.onUsage(usage);
           } catch { /* 回调异常不影响批改 */ }
         }
         // 思考占满输出预算时正文会被截断：有正文就交给上层「按已产出内容捞分 + 强制人工复核」，
@@ -2658,7 +2895,8 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   }
   // src/core/ota.ts
   // 默认走 raw.githubusercontent.com 上的 version.json：不受 GitHub API 匿名限流影响。
-  var DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json";
+  // 只在这里定义一次来源：默认源以配置里的 DEFAULT_CONFIG.ota.source 为准（config.ts 先加载）。
+var DEFAULT_UPDATE_SOURCE = DEFAULT_CONFIG.ota.source;
   var GITHUB_RATE_LIMIT_MESSAGE = "GitHub API \u9650\u6D41\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u91CC\u628A\u66F4\u65B0\u6E90\u6539\u4E3A raw version.json \u5730\u5740";
 
   function parseVersion(value) {
@@ -2916,7 +3154,8 @@ function judgeSubmit(hookActive2, signal, paperChanged = false) {
   }
 
 // src/core/prompt.ts
-var PROMPT_VERSION = "zygr-prompt-v6-vlm";
+// v7：删掉早已下线的「切块重排」指令（代码里不存在任何切块实现，会误导模型读图顺序）。
+var PROMPT_VERSION = "zygr-prompt-v7-vlm";
 // 输出档位：直接决定模型要写多少字，也就决定输出 token。
 var OUTPUT_MODES = {
   brief: { label: "\u7B80\u7565\uFF08\u53EA\u7ED9\u5206\uFF0C\u6700\u7701 token\uFF09", maxTokens: 400 },
@@ -2974,7 +3213,7 @@ ${maxScoreLine(context, question)}`,
     `\u3010\u5C0F\u9898\u3011
 ${subQuestionLines(question)}`,
     answer,
-    "\u6CE8\u610F\uFF1A\u968F\u9644\u56FE\u7247\u4EC5\u4E3A\u672C\u6B21\u5B66\u751F\u4F5C\u7B54\uFF0C\u7B54\u5377\u4E0A\u7684\u5370\u5237\u9898\u5E72\u4E0D\u5C5E\u4E8E\u5B66\u751F\u4F5C\u7B54\uFF1B\u82E5\u5DF2\u5254\u9664\u7A7A\u767D\u6216\u91CD\u590D\u56FE\u7247\uFF0C\u4EC5\u57FA\u4E8E\u5269\u4F59\u56FE\u7247\u8BC4\u5224\uFF1B\u56FE\u7247\u53EF\u80FD\u88AB\u5207\u5757\u540E\u4ECE\u5DE6\u5230\u53F3\u3001\u4ECE\u4E0A\u5230\u4E0B\u91CD\u6392\uFF0C\u8BF7\u6309\u8BE5\u987A\u5E8F\u9605\u8BFB\u3002",
+    "\u6CE8\u610F\uFF1A\u968F\u9644\u56FE\u7247\u4EC5\u4E3A\u672C\u6B21\u5B66\u751F\u4F5C\u7B54\uFF0C\u7B54\u5377\u4E0A\u7684\u5370\u5237\u9898\u5E72\u4E0D\u5C5E\u4E8E\u5B66\u751F\u4F5C\u7B54\uFF1B\u82E5\u5DF2\u5254\u9664\u7A7A\u767D\u6216\u91CD\u590D\u56FE\u7247\uFF0C\u4EC5\u57FA\u4E8E\u5269\u4F59\u56FE\u7247\u8BC4\u5224\uFF1B\u591A\u9875\u4F5C\u7B54\u6309\u56FE\u7247\u987A\u5E8F\u9605\u8BFB\u3002",
     "===== \u8F93\u51FA =====",
     "\u53EA\u8F93\u51FA JSON\u3002"
   ];
@@ -3081,14 +3320,15 @@ ${subQuestionLines(question)}`,
       "7. 常见失分写进扣分/不给分：因果倒置、区域错位、只答现象不答成因、漏限制条件（季节/方位/尺度）、只答单方面、术语错误。",
       "8. 多小问按小问分节，每小问分值之和等于该小问满分；题目没给各小问分值时按总分平均分配并注明。"
     ];
+    // 续编号：三条可选项可能同时命中，硬编码 "9." 会出现两条同号，模型只执行其中一条。
     if (/综合|材料/.test(value)) {
-      lines.push("9. 综合/材料题先提取材料中的文字与图表信息，再对应地理原理；每个采分点注明「材料依据 + 原理 + 结论」，缺材料依据的按半额。");
+      lines.push(`${lines.length + 1}. 综合/材料题先提取材料中的文字与图表信息，再对应地理原理；每个采分点注明「材料依据 + 原理 + 结论」，缺材料依据的按半额。`);
     }
     if (/读图/.test(value)) {
-      lines.push("9. 读图题按「方位/分布/变化/数值」分层描述；判读错位、漏图例或漏单位的该点不得分。");
+      lines.push(`${lines.length + 1}. 读图题按「方位/分布/变化/数值」分层描述；判读错位、漏图例或漏单位的该点不得分。`);
     }
     if (/是否|赞同|反对|建议|措施|理由|谈谈|看法/.test(text)) {
-      lines.push("9. 开放性设问先明确观点（1 分），再给至少两条结合本题区域的论据（每条 1–2 分）；只表态不给论据不得分；合理即可。");
+      lines.push(`${lines.length + 1}. 开放性设问先明确观点（1 分），再给至少两条结合本题区域的论据（每条 1–2 分）；只表态不给论据不得分；合理即可。`);
     }
     return lines.join("\n");
   }
@@ -3157,8 +3397,37 @@ ${subQuestionLines(question)}`,
 
   function cleanRubricText(text) {
     let value = String(text || "").trim();
-    value = value.replace(/^```[a-zA-Z]*\s*/, "").replace(/\s*```$/, "");
+    // 围栏前可能有「好的，以下是评分标准：」这类开场白：取第一段与最后一段围栏之间的内容，
+    // 否则整段 Markdown 围栏会被原样塞进批改提示词。
+    const first = value.indexOf("```");
+    const last = value.lastIndexOf("```");
+    if (first >= 0 && last > first) {
+      value = value.slice(first + 3, last).replace(/^[A-Za-z0-9_-]*[ \t]*\r?\n?/, "").trim();
+    } else {
+      value = value.replace(/^```[a-zA-Z]*\s*/, "").replace(/\s*```$/, "").trim();
+    }
     return value.trim();
+  }
+  // 粗略核对「各得分点分值之和 = 满分」：只统计以「N 分」结尾的独立得分点行，
+  // 跳过区间写法（1–2 分）与满分/合计行，避免误报干扰老师。
+  function rubricScoreSumWarning(text, maxScore) {
+    if (!(Number(maxScore) > 0)) return "";
+    const lines = String(text || "").split(/\r?\n/);
+    let sum = 0;
+    let points = 0;
+    for (const line of lines) {
+      const value = line.trim();
+      if (!value || /满分|总分|合计|小计|分值之和|任答|言之有理/.test(value)) continue;
+      if (/\d\s*[—–~至-]\s*\d/.test(value)) continue;
+      const match = value.match(/[（(]?\s*(\d+(?:\.\d+)?)\s*分\s*[）)]?\s*$/);
+      if (!match) continue;
+      sum += Number(match[1]);
+      points += 1;
+    }
+    if (points < 2) return "";
+    const total = Math.round(sum * 100) / 100;
+    if (Math.abs(total - Number(maxScore)) < 0.01) return "";
+    return `\u3010\u9700\u6838\u5BF9\u3011\u5404\u5F97\u5206\u70B9\u5206\u503C\u5408\u8BA1 ${total} \u5206\uFF0C\u4E0E\u6EE1\u5206 ${Number(maxScore)} \u5206\u4E0D\u4E00\u81F4\uFF08\u672C\u9898 ${points} \u4E2A\u5F97\u5206\u70B9\uFF09\uFF0C\u8BF7\u5148\u6838\u5BF9\u518D\u4F7F\u7528\u3002`;
   }
 
   async function generateRubric(payload, service, rateLimiter, imageConfig) {
@@ -3181,6 +3450,10 @@ ${subQuestionLines(question)}`,
         if (image?.dataUrl) prepared.push(image);
       } catch { /* \u56FE\u7247\u5904\u7406\u5931\u8D25\u5219\u8DF3\u8FC7 */ }
     }
+    // 缺图时提示词会退回「请根据题目推断」，等于让模型编标准答案：必须拦下而不是静默降级。
+    if (prepared.length < rawImages.length) {
+      throw new Error(`\u6709 ${rawImages.length - prepared.length} \u5F20\u6807\u51C6\u7B54\u6848\u56FE\u7247\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u751F\u6210\uFF1A\u7F3A\u56FE\u4F1A\u8BA9\u6A21\u578B\u51ED\u7A7A\u63A8\u65AD\u6807\u51C6\uFF0C\u8BF7\u91CD\u8BD5\u6216\u6539\u586B\u6587\u5B57\u6807\u51C6\u7B54\u6848`);
+    }
     const prompt = buildRubricPrompt({ subject, questionType, question, answerText, maxScore, hasImages: prepared.length > 0 });
     const content = [{ type: "text", text: prompt }];
     for (const image of prepared) {
@@ -3190,13 +3463,22 @@ ${subQuestionLines(question)}`,
       { role: "system", content: "\u4F60\u662F\u7ECF\u9A8C\u4E30\u5BCC\u7684\u547D\u9898\u4E0E\u9605\u5377\u4E13\u5BB6\uFF0C\u64C5\u957F\u628A\u5B66\u6821\u6807\u51C6\u7B54\u6848\u6574\u7406\u6210\u7ED3\u6784\u6E05\u6670\u3001\u53EF\u5224\u5B9A\u3001\u53EF\u76F4\u63A5\u7528\u4E8E AI \u9605\u5377\u7684\u8BC4\u5206\u6807\u51C6\u3002\u5BF9\u4E8E\u6309\u70B9\u7ED9\u5206\u9898\uFF0C\u53EA\u5217\u5F97\u5206\u70B9\uFF0C\u7B54\u4E0D\u5230\u70B9\u4E0D\u7ED9\u5206\uFF0C\u7EDD\u4E0D\u8BBE\u7F6E\u5012\u6263\u89C4\u5219\u3002" },
       { role: "user", content }
     ];
+    // 给输出一个上限，挡住模型絮叨的长尾费用；截断必须报错，半份标准粘进批改上下文比不生成更糟。
+    let truncated = false;
     const raw = await chatCompletion(service, messages, {
       rateLimiter,
       timeoutMs: 9e4,
+      maxTokens: 2000,
       estimatedTokens: estimateTokens(prompt, prepared.length),
-      temperature: 0.3
+      temperature: 0.3,
+      onTruncated: () => {
+        truncated = true;
+      }
     });
-    return cleanRubricText(raw);
+    if (truncated) throw new Error("\u8BC4\u5206\u6807\u51C6\u751F\u6210\u88AB\u957F\u5EA6\u4E0A\u9650\u622A\u65AD\uFF0C\u8BF7\u7F29\u77ED\u8F93\u5165\u540E\u91CD\u8BD5");
+    const cleaned = cleanRubricText(raw);
+    // 警告与正文分开返回：警告只用于界面提示，绝不能跟着标准一起填进批改上下文。
+    return { text: cleaned, warning: rubricScoreSumWarning(cleaned, maxScore) };
   }
   // src/core/parse.ts
   var STATUS_MAP = {
@@ -3247,7 +3529,15 @@ ${subQuestionLines(question)}`,
     const rawIndexes = value
       .map((item) => Number(asRecord(item)?.i ?? asRecord(item)?.index))
       .filter((index) => Number.isInteger(index) && index >= 0);
-    const shifted = rawIndexes.length > 0 && !rawIndexes.includes(0) && Math.max(...rawIndexes) <= subQuestions.length;
+    // 只在「编号恰好覆盖 1..n 且 n 等于小题数」时才左移：只返回一个 i=1 时，
+    // 它可能本来指第 2 题，盲目左移会在面板上显示错误的题目归属。
+    const shifted = rawIndexes.length > 0
+      && !rawIndexes.includes(0)
+      && subQuestions.length > 0
+      && rawIndexes.length === subQuestions.length
+      && new Set(rawIndexes).size === rawIndexes.length
+      && Math.max(...rawIndexes) === subQuestions.length
+      && Math.min(...rawIndexes) === 1;
     return value.flatMap((item) => {
       const record = asRecord(item);
       if (!record) return [];
@@ -3366,6 +3656,8 @@ ${subQuestionLines(question)}`,
         continue;
       }
       if (ch === "}" || ch === "]") {
+        // 配对校验：多出来的右括号会让 stack 提前清空，后面补齐的候选必然解析失败。
+        if (stack.length === 0 || stack[stack.length - 1] !== ch) return null;
         stack.pop();
         marks.push(i);
         continue;
@@ -3415,9 +3707,17 @@ ${subQuestionLines(question)}`,
   // 文本模型常把「看不到图」包装成一个合法的 legible + 0 分。分数 0、状态却是「可辨认」、
   // 理由又说图片无法辨认时，不能当成学生答错；按能力问题作废，避免整批写下 0 分。
   function isVisionBlockedResult(grade, raw) {
-    if (looksLikeVisionFailure(`${grade?.reason || ""}\n${raw || ""}`)) return true;
-    const reason = `${grade?.reason || ""}\n${raw || ""}`;
-    return Number(grade?.score) === 0
+    const score = Number(grade?.score) || 0;
+    const hasSubScore = Array.isArray(grade?.subScores) && grade.subScores.some((item) => Number(item?.score) > 0);
+    // 给过分、或小题有得分，说明模型确实看到了图：评语里引用的句子不能当作能力问题。
+    // 否则学生作文里出现「无法查看图片」被模型抄进评语，就会误停整个连续批阅。
+    if (score > 0 || hasSubScore) return false;
+    const reason = String(grade?.reason || "");
+    if (looksLikeVisionFailure(reason)) return true;
+    // 完全没解析出结构时（纯文本拒答），才退回扫原文。
+    const parsedNothing = score === 0 && !(grade?.subScores || []).length;
+    if (parsedNothing && looksLikeVisionFailure(raw)) return true;
+    return score === 0
       && grade?.status === "legible"
       && /(?:图片|图像)(?:无法|不能)辨认|无法判断作答内容/.test(reason);
   }
@@ -3484,13 +3784,16 @@ async function gradeQuestion(options) {
   const { config, question, cache, rateLimiter } = options;
   const wanted = normalizeThinkingMode(config.pipeline.thinkingMode !== void 0 ? config.pipeline.thinkingMode : config.pipeline.disableThinking);
   const forcedByModel = wanted === "off" && isForcedThinkingModel(config.pipeline.vlm.platform, config.pipeline.vlm.model);
-  // 已知强制思考的模型直接按「模型默认」走，省掉一次注定失败的 400 请求。
-  config.pipeline.vlm.thinkingMode = forcedByModel ? "auto" : clampThinkingLevel(config.pipeline.vlm.platform, wanted);
+  // 只在局部副本上收敛思考档位：直接改 config 会把用户选的「关闭」悄悄固化成 auto 并写进存储。
+  const gradeService = {
+    ...config.pipeline.vlm,
+    // 已知强制思考的模型直接按「模型默认」走，省掉一次注定失败的 400 请求。
+    thinkingMode: forcedByModel ? "auto" : clampThinkingLevel(config.pipeline.vlm.platform, wanted)
+  };
   const startedAt = Date.now();
   const stage = (name, detail) => options.events?.onStage?.(name, detail);
   const reviewReasons = [];
   const maxScore = config.context.maxScore > 0 ? config.context.maxScore : question.maxScore;
-  const gradeService = config.pipeline.vlm;
   if (!configured(gradeService)) throw new Error("\u6279\u6539\u670D\u52A1\u672A\u914D\u7F6E\u5B8C\u6574\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u586B\u5199\u591A\u6A21\u6001\u670D\u52A1\u7684\u63A5\u53E3\u5730\u5740\u4E0E\u6A21\u578B");
   // 学科策略优先于手动尺寸；未选学科时完全按手动参数。
   const imageOptions = resolveImageOptions(config);
@@ -3529,10 +3832,9 @@ async function gradeQuestion(options) {
     throw new Error("\u672A\u83B7\u53D6\u5230\u53EF\u7528\u4F5C\u7B54\u56FE\u7247\uFF1A\u56FE\u7247\u94FE\u63A5\u53EF\u80FD\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u6309\u6D4F\u89C8\u5668 F5 \u5237\u65B0\u5F53\u524D\u9605\u5377\u9875\uFF0C\u6216\u9000\u51FA\u540E\u91CD\u65B0\u8FDB\u5165\u9605\u5377\u4EFB\u52A1\u518D\u8BD5");
   }
   const payloadImages = usable;
-  const prompt = buildGradingPrompt(question, config.context, {
-    outputMode,
-    removedImages: removed.length
-  });
+  // 固定段落必须逐字不变才能命中平台前缀缓存：剔除张数这类动态值不能进提示词，
+  // 只能在复核原因里体现（prompt.ts 里那句「已剔除空白或重复图片」是固定文案）。
+  const prompt = buildGradingPrompt(question, config.context, { outputMode });
   stage("\u6A21\u578B\u8BC4\u5206", gradeService.model);
   const grade = await runGrade(gradeService, question, maxScore, prompt, payloadImages, config, rateLimiter, imageOptions, forcedByModel);
   // 同一道题连续多份都拿不到前缀命中时，在结果里留一个可点击的排查入口。
@@ -3567,6 +3869,10 @@ async function gradeQuestion(options) {
   // 无法辨认却给了分：多半是模型凭印象打分，必须人工确认。
   if (grade.status === "illegible" && grade.score > 0) {
     reviewReasons.push("\u8BC6\u522B\u4E3A\u65E0\u6CD5\u8FA8\u8BA4\u5374\u7ED9\u4E86\u6B63\u5206\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9E");
+  }
+  // 声称看不清图却给了分：不再按能力问题作废（避免学生引用原句被误伤），但必须让人看一眼。
+  if (Number(grade.score) > 0 && /(?:\u56FE\u7247|\u56FE\u50CF)(?:\u65E0\u6CD5|\u4E0D\u80FD)\u8FA8\u8BA4|\u65E0\u6CD5\u5224\u65AD\u4F5C\u7B54\u5185\u5BB9/.test(String(grade.reason || ""))) {
+    reviewReasons.push("\u6A21\u578B\u79F0\u56FE\u7247\u65E0\u6CD5\u8FA8\u8BA4\u5374\u7ED9\u4E86\u6B63\u5206\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9E");
   }
   if (grade.scoreUncertain) reviewReasons.push("\u672A\u80FD\u4ECE\u6A21\u578B\u8F93\u51FA\u4E2D\u786E\u5B9A\u5206\u6570\uFF0C\u8BF7\u4EBA\u5DE5\u6838\u5B9A");
   // 截断捞回的结果：总分可用但明细/评语可能不全，必须人工复核，不允许直接提交。
@@ -3638,13 +3944,16 @@ async function gradeQuestion(options) {
       }
       const time = this.now();
       this.starts.push(time);
-      this.tokens.push({ at: time, value: estimatedTokens });
+      const slot = { at: time, value: estimatedTokens };
+      this.tokens.push(slot);
       this.active += 1;
+      return slot;
     }
+    // 把本次请求的配额槽交给 task：请求结束后可用响应里的真实 usage 回填，修正估算偏差。
     async run(task, estimatedTokens = 0) {
-      await this.acquire(estimatedTokens);
+      const slot = await this.acquire(estimatedTokens);
       try {
-        return await task();
+        return await task(slot);
       } finally {
         this.active -= 1;
       }
@@ -3768,6 +4077,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
 .zp-ver { padding: 1px 6px; border-radius: 999px; background: var(--z-fill); color: var(--z-ink3); font-size: 9.5px; font-weight: 500; }
 .zp-ver-update { padding: 1px 6px; border: 0; border-radius: 999px; background: #fff3d6; color: #9a6700; font-size: 9.5px; font-weight: 600; cursor: pointer; }
 .zp-ver-update:hover { background: #ffe4a3; }
+.zp-ver-update:disabled { cursor: default; opacity: .85; }
+.zp-ver-update:disabled:hover { background: #fff3d6; }
 .zp-sub { display: block; max-width: 236px; margin-top: 1px; font-size: 11px; color: var(--z-ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zp-header-actions { display: flex; flex: none; gap: 2px; margin-left: auto; }
 .zp-iconbtn { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--z-ink2); transition: background .18s, color .18s; }
@@ -4217,6 +4528,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       this.callbacks = callbacks;
       this.toastTimer = 0;
       this.cacheMiss = null;
+      // 改分状态：总分与小题谁被手动改过，决定提交时以谁为准（见 main.ts applyScoreEdits）。
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
       this.updateUrl = "";
       this.host = document.createElement("div");
       this.host.className = "zygr-host";
@@ -4243,7 +4556,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
             <div class="zp-titleline">
               <strong>\u667A\u9605\u6279\u6539\u52A9\u624B</strong>
               <span class="zp-ver" id="zygr-version" title="\u5F53\u524D\u811A\u672C\u7248\u672C">v--</span>
-              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u65B0\u7248\u672C" hidden></button>
+              <button class="zp-ver-update" id="zygr-update-badge" data-act="update" title="\u6709\u66F4\u65B0" disabled>\u68C0\u67E5\u4E2D\u2026</button>
             </div>
             <span class="zp-sub" id="zygr-subtitle">\u7B49\u5F85\u8BFB\u53D6\u9898\u76EE</span>
           </div>
@@ -4467,17 +4780,49 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     setUpdate(version, url) {
       const button = this.shadow.querySelector("#zygr-update");
       const badge = this.shadow.querySelector("#zygr-update-badge");
-      this.updateUrl = String(url || "");
+      const state = String(version || "");
+      const hasUpdate = state !== "checking" && state !== "failed" && state !== "";
+      this.updateUrl = hasUpdate ? String(url || "") : "";
       if (button) {
-        button.hidden = !version;
-        button.textContent = version ? `\u65B0\u7248\u672C ${version}` : "";
-        button.title = version ? `\u524D\u5F80\u4E0B\u8F7D ${version}` : "";
+        button.hidden = !hasUpdate;
+        button.textContent = hasUpdate ? `\u65B0\u7248\u672C ${state}` : "";
+        button.title = hasUpdate ? `\u524D\u5F80\u4E0B\u8F7D ${state}` : "";
       }
-      if (badge) {
-        badge.hidden = !version;
-        badge.textContent = version ? `\u2192 v${version}` : "";
-        badge.title = version ? `\u6709\u65B0\u7248\u672C v${version}` : "";
+      if (!badge) return;
+      badge.hidden = false;
+      if (state === "checking") {
+        badge.textContent = "\u68C0\u67E5\u4E2D\u2026";
+        badge.title = "\u68C0\u67E5\u4E2D\u2026";
+      } else if (state === "failed") {
+        badge.textContent = "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+        badge.title = "\u66F4\u65B0\u68C0\u67E5\u5931\u8D25";
+      } else if (hasUpdate) {
+        badge.textContent = `\u6709\u66F4\u65B0 \u2192 v${state}`;
+        badge.title = `\u524D\u5F80\u4E0B\u8F7D v${state}`;
+      } else {
+        badge.textContent = "\u5DF2\u662F\u6700\u65B0\u7248";
+        badge.title = "\u5DF2\u662F\u6700\u65B0\u7248";
       }
+      badge.disabled = !hasUpdate;
+      if (hasUpdate) badge.setAttribute("data-act", "update");
+      else badge.removeAttribute("data-act");
+    }
+    // 本轮根本没检查（间隔未到 / OTA 已关闭）：清空徽标，不能显示「已是最新版本」误导用户。
+    clearUpdate() {
+      this.updateUrl = "";
+      const button = this.shadow.querySelector("#zygr-update");
+      if (button) {
+        button.hidden = true;
+        button.textContent = "";
+        button.title = "";
+      }
+      const badge = this.shadow.querySelector("#zygr-update-badge");
+      if (!badge) return;
+      badge.hidden = true;
+      badge.textContent = "";
+      badge.title = "";
+      badge.disabled = true;
+      badge.removeAttribute("data-act");
     }
     setBusy(busy, label = "\u5904\u7406\u4E2D") {
       this.shadow.querySelectorAll('.zp-foot .zp-btn:not([data-act="continuous"]), .zp-quiet, [data-output-mode]').forEach((button) => {
@@ -4521,6 +4866,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       const container = this.q("#zygr-result");
       container.replaceChildren();
       this.cacheMiss = result.cacheMiss || null;
+      // 重新渲染即回到「未修改」状态：提交前回显一次最终结果，改分归属不会跨结果残留。
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
 
       const head = document.createElement("div");
       head.className = "zp-scorehead";
@@ -4539,6 +4886,24 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       scoreInput.value = String(Math.round(result.score * 10) / 10);
       scoreInput.title = "\u53EF\u76F4\u63A5\u4FEE\u6539\u603B\u5206";
       scoreInput.setAttribute("aria-label", "\u603B\u5206");
+      scoreInput.addEventListener("input", () => {
+        this.scoreDirty.total = true;
+        this.scoreDirty.sub = false;
+        this.scoreDirty.lastEdited = "total";
+      });
+      // 只改小题时总分跟着走，避免面板显示与提交值不一致；总分被手动改过就不再自动覆盖。
+      const syncTotalFromSubs = () => {
+        if (this.scoreDirty.total) return;
+        const inputs = [...this.shadow.querySelectorAll(".zp-subinput")];
+        if (inputs.length === 0) return;
+        // 空框提交时会被跳过（沿用原分），同步总分也要按原分算，否则面板显示与最终提交值不一致。
+        const sum = inputs.reduce((total, input) => {
+          const raw = String(input.value).trim();
+          const value = raw === "" ? Number(input.dataset.initial) || 0 : Number(raw) || 0;
+          return total + value;
+        }, 0);
+        scoreInput.value = String(Math.round(sum * 10) / 10);
+      };
       const unit = document.createElement("span");
       unit.textContent = `/ ${result.maxScore || "\u2014"}`;
       score.append(scoreInput, unit);
@@ -4589,9 +4954,17 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           subInput.max = String(item.maxScore || 999);
           subInput.step = "0.5";
           subInput.value = String(Math.round(Number(item.score) * 10) / 10);
+          // 记下原始分：清空输入框时总分按原分同步，与提交时「空框跳过」的口径保持一致。
+          subInput.dataset.initial = String(Number(item.score) || 0);
           subInput.dataset.scoreIndex = String(index);
           subInput.title = "\u53EF\u76F4\u63A5\u4FEE\u6539\u8BE5\u5C0F\u9898\u5F97\u5206";
           subInput.setAttribute("aria-label", `\u5C0F\u9898 ${item.label} \u5F97\u5206`);
+          subInput.addEventListener("input", () => {
+            this.scoreDirty.sub = true;
+            this.scoreDirty.total = false;
+            this.scoreDirty.lastEdited = "sub";
+            syncTotalFromSubs();
+          });
           const max = document.createElement("em");
           max.textContent = `/ ${item.maxScore || "\u2014"}`;
           wrap.append(subInput, max);
@@ -4708,6 +5081,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       const container = this.q("#zygr-result");
       container.replaceChildren();
       this.cacheMiss = null;
+      this.scoreDirty = { total: false, sub: false, lastEdited: "" };
       this.hideCacheHelp();
       const empty = document.createElement("div");
       empty.className = "zp-empty";
@@ -4715,13 +5089,18 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       container.appendChild(empty);
       this.setStage("\u5C31\u7EEA");
     }
+    // 返回「输入框现值 + 谁被改过」：清空的框按 null 处理，不能当 0 写进平台。
     getScoreEdits() {
       const total = this.shadow.querySelector(".zp-total");
       const subInputs = [...this.shadow.querySelectorAll(".zp-subinput")];
-      const subScores = subInputs.map((input) => Number(input.value));
+      const subScores = subInputs.map((input) => (input.value.trim() === "" ? null : Number(input.value)));
+      const totalValue = total && total.value.trim() !== "" ? Number(total.value) : null;
       return {
-        total: total && total.value.trim() !== "" ? Number(total.value) : null,
-        subScores: subInputs.length ? subScores : null
+        total: Number.isFinite(totalValue) ? totalValue : null,
+        subScores: subInputs.length ? subScores : null,
+        totalDirty: Boolean(this.scoreDirty.total),
+        subDirty: Boolean(this.scoreDirty.sub),
+        lastEdited: this.scoreDirty.lastEdited || ""
       };
     }
     toast(message) {
@@ -4758,7 +5137,17 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
   function normalizeHistoryEntries(entries) {
     return (Array.isArray(entries) ? entries : []).map((entry) => {
       if (!entry || !entry.question) return null;
-      if (entry.result && typeof entry.result === "object") return entry;
+      if (entry.result && typeof entry.result === "object") {
+        // result 存在但可能缺数组字段（早期版本写过精简结果）：补成空数组，渲染才不会抛错。
+        return {
+          ...entry,
+          result: {
+            ...entry.result,
+            subScores: Array.isArray(entry.result.subScores) ? entry.result.subScores : [],
+            reviewReasons: Array.isArray(entry.result.reviewReasons) ? entry.result.reviewReasons : []
+          }
+        };
+      }
       return {
         ...entry,
         result: {
@@ -5499,7 +5888,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           return;
         }
         if (action === "gen-apply") {
-          const result = this.shadow.querySelector('[data-gen="result"]')?.value || "";
+          const result = this.genRubricText();
           if (!result.trim()) return this.toast("\u8BF7\u5148\u751F\u6210\u8BC4\u5206\u6807\u51C6");
           const genValue = (key) => String(this.shadow.querySelector(`[data-gen="${key}"]`)?.value ?? "").trim();
           const question = genValue("question");
@@ -5539,7 +5928,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           return;
         }
         if (action === "gen-copy") {
-          const result = this.shadow.querySelector('[data-gen="result"]')?.value || "";
+          const result = this.genRubricText();
           if (!result.trim()) return this.toast("\u8BF7\u5148\u751F\u6210\u8BC4\u5206\u6807\u51C6");
           void navigator.clipboard?.writeText(result).then(
             () => this.toast("\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F"),
@@ -5600,9 +5989,12 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           this.callbacks.onSave(this.getDraft());
           this.toast("\u914D\u7F6E\u5DF2\u4FDD\u5B58");
         } else if (action === "reset") {
+          // 破坏性操作必须二次确认：这两个按钮以前点一下就清空接口地址与 API Key。
+          if (!window.confirm("\u6062\u590D\u9ED8\u8BA4\u4F1A\u6E05\u7A7A\u63A5\u53E3\u5730\u5740\u3001API Key \u4E0E\u56FE\u7247\u53C2\u6570\uFF0C\u786E\u5B9A\u7EE7\u7EED\uFF1F")) return;
           this.callbacks.onReset();
           this.toast("\u5DF2\u6062\u590D\u9ED8\u8BA4\u503C\uFF0C\u8BF7\u91CD\u65B0\u586B\u5199\u63A5\u53E3\u4FE1\u606F");
         } else if (action === "clear") {
+          if (!window.confirm("\u5C06\u5220\u9664\u5386\u53F2\u3001\u7F13\u5B58\u3001\u6807\u51C6\u5E93\u4E0E\u5168\u90E8\u914D\u7F6E\uFF0C\u4E14\u65E0\u6CD5\u6062\u590D\u3002\u786E\u5B9A\u6E05\u7A7A\uFF1F")) return;
           this.callbacks.onClear();
           this.toast("\u5DF2\u6E05\u7A7A\u5168\u90E8\u6570\u636E");
         }
@@ -5870,6 +6262,14 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       const thumbs = this.shadow.querySelector("[data-gen-thumbs]");
       if (thumbs) thumbs.textContent = `\u5DF2\u9009 ${this.rubricImages.length} \u5F20\u56FE\u7247`;
     }
+    // 填入/复制时统一剔掉「需核对」警告行：即使老师手工粘过，也不能让它进入批改提示词。
+    genRubricText() {
+      return String(this.shadow.querySelector('[data-gen="result"]')?.value || "")
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*\u3010\u9700\u6838\u5BF9\u3011/.test(line))
+        .join("\n")
+        .trim();
+    }
     async generateRubric() {
       const draft = this.getDraft();
       const status = this.shadow.querySelector('[data-status="gen"]');
@@ -5896,10 +6296,18 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       if (button) button.disabled = true;
       try {
         const result = await this.callbacks.onGenerateRubric(draft, payload);
+        // 兼容旧返回：字符串只当正文；返回 { text, warning } 时警告只用于提示，不写进标准。
+        const text = typeof result === "string" ? result : String(result?.text || "");
+        const warning = typeof result === "string" ? "" : String(result?.warning || "");
         const resultField = this.shadow.querySelector('[data-gen="result"]');
-        if (resultField) resultField.value = result;
-        setStatus("\u751F\u6210\u5B8C\u6210", "ok");
-        this.toast("\u751F\u6210\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u5E76\u5FAE\u8C03");
+        if (resultField) resultField.value = text;
+        if (warning) {
+          setStatus("\u751F\u6210\u5B8C\u6210\uFF0C\u4F46\u9700\u6838\u5BF9\u5206\u503C", "warn");
+          this.toast(warning.slice(0, 120));
+        } else {
+          setStatus("\u751F\u6210\u5B8C\u6210", "ok");
+          this.toast("\u751F\u6210\u5B8C\u6210\uFF0C\u8BF7\u68C0\u67E5\u5E76\u5FAE\u8C03");
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "\u751F\u6210\u5931\u8D25";
         const detail = error?.configSummary ? ` | ${error.configSummary}` : "";
@@ -5974,7 +6382,18 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       this.shadow.querySelectorAll("[data-field]").forEach((element) => {
         const path = element.dataset.field;
         if (!path) return;
-        const value = element instanceof HTMLInputElement && element.type === "checkbox" ? element.checked : element instanceof HTMLInputElement && element.type === "number" ? Number(element.value) : element.value;
+        let value;
+        if (element instanceof HTMLInputElement && element.type === "checkbox") {
+          value = element.checked;
+        } else if (element instanceof HTMLInputElement && element.type === "number") {
+          // 清空数字框不能写成 0：缓存天数写 0 等于静默关掉缓存，TPM 写 0 等于拒绝所有请求。
+          if (String(element.value).trim() === "") return;
+          const number = Number(element.value);
+          if (!Number.isFinite(number)) return;
+          value = number;
+        } else {
+          value = element.value;
+        }
         setPath(draft, path, value);
       });
       return draft;
@@ -6168,7 +6587,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         return probeThinking(draft.pipeline.vlm);
       },
       onImport: (data) => {
-        config = merge(DEFAULT_CONFIG, data.config);
+        // 导入先规整再落盘：备份里的 null / 数字 endpoint 不能把默认配置覆盖成不可用状态。
+        config = sanitizeConfig(data.config);
         saveConfig(config);
         if (isRecord(data.keys)) savePlatformKeys(data.keys);
         if (isRecord(data.models)) savePlatformModels(data.models);
@@ -6215,11 +6635,16 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     });
     const historyPanel = new HistoryPanel({
       onExport: (kind) => {
-        downloadText(
-          exportFilename(kind),
-          kind === "csv" ? toCsv(loadHistory()) : toHtml(loadHistory()),
-          kind === "csv" ? "text/csv;charset=utf-8" : "text/html;charset=utf-8"
-        );
+        try {
+          downloadText(
+            exportFilename(kind),
+            kind === "csv" ? toCsv(loadHistory()) : toHtml(loadHistory()),
+            kind === "csv" ? "text/csv;charset=utf-8" : "text/html;charset=utf-8"
+          );
+        } catch (error) {
+          // 旧记录可能缺字段：toCsv/toHtml 内部已兜底，这里只防最后一层意外。
+          panel.toast(`\u5BFC\u51FA\u5931\u8D25\uFF1A${error instanceof Error ? error.message : "\u8BB0\u5F55\u683C\u5F0F\u5F02\u5E38"}`);
+        }
       },
       onClear: () => {
         clearHistory();
@@ -6249,10 +6674,21 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       updateProgress();
     });
     panel.setCache(pipelineLabel(config));
-    if (validateConfig(config).length > 0) {
+    if (configErrors(config).length > 0) {
       panel.setSubtitle("\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u5B8C\u6210\u914D\u7F6E");
     }
+    // 先清空徽标：本轮要不要检查由 runUpdateCheck 按间隔决定，未检查时不能谎称「已是最新版本」。
+    panel.clearUpdate();
+    // 启动按「检查间隔」走：设置里的间隔小时数必须真的生效，不能每次刷新页面都请求一次。
     void runUpdateCheck(false);
+    // 校验只用来提示，绝不能让启动流程挂掉：坏配置下至少要保证设置面板还能打开。
+    function configErrors(target) {
+      try {
+        return validateConfig(target);
+      } catch {
+        return ["\u914D\u7F6E\u683C\u5F0F\u5F02\u5E38\uFF0C\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u91CD\u65B0\u4FDD\u5B58"];
+      }
+    }
     async function testService(draft) {
       const serviceLimiter = buildLimiter(draft);
       draft.pipeline.vlm.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
@@ -6262,21 +6698,28 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     }
     async function runUpdateCheck(force = false, fromSettings = false, draft = null) {
       const active = draft || config;
-      if (!force && !shouldCheckUpdate(active)) return null;
-      if (!draft) {
-        active.ota.lastCheckAt = Date.now();
-        saveConfig(active);
+      if (!force && !shouldCheckUpdate(active)) {
+        // 跳过检查时清空徽标：既不能停在「检查中…」，也不能谎称「已是最新版本」。
+        panel.clearUpdate();
+        return null;
       }
+      panel.setUpdate("checking");
       try {
         const result = await checkForUpdate(active.ota.source, ZYGR_VERSION);
+        // 成功拿到结果后才记时间：失败不占用检查间隔，下次刷新还能重试。
+        if (!draft) {
+          active.ota.lastCheckAt = Date.now();
+          saveConfig(active);
+        }
         const visible = updateIsVisible(result, active.ota.skipVersion);
+        panel.setUpdate(visible ? result.latestVersion : null, visible ? (result.downloadUrl || result.releaseUrl) : "");
         if (visible) {
-          panel.setUpdate(result.latestVersion, result.downloadUrl || result.releaseUrl);
           panel.toast(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}\uFF0C\u53EF\u70B9\u51FB\u9762\u677F\u300C\u65B0\u7248\u672C\u300D\u4E0B\u8F7D`);
         }
         settingsPanel?.setUpdateResult(visible ? result : { ...result, available: false });
         return result;
       } catch (error) {
+        panel.setUpdate("failed");
         if (fromSettings) throw error;
         return null;
       }
@@ -6304,7 +6747,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         saveConfig(config);
         panel.toast(`\u5DF2\u6309\u9875\u9762\u540C\u6B65\u6EE1\u5206\uFF1A${scoreCheck.maxScore} \u5206`);
       }
-      const errors = validateConfig(config);
+      const errors = configErrors(config);
       if (errors.length > 0) {
         panel.showError(`${errors[0]}\uFF08\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u624B\u52A8\u4FEE\u6539\uFF09`);
         return false;
@@ -6349,7 +6792,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           id: regradeTarget?.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           createdAt: regradeTarget?.createdAt || Date.now(),
           question: historyQuestion(currentQuestion),
-          result,
+          result: historyResult(result),
           submitted: false
         };
         lastHistoryId = historyEntry.id;
@@ -6435,38 +6878,21 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         imageKeys: (question.images || []).map(stableImageKey)
       };
     }
+    // 历史只留展示需要的字段：模型原文（raw）与会话内用的 cacheKey 存进去只会白占配额、拖慢每次读取。
+    function historyResult(result) {
+      if (!isRecord(result)) return result;
+      const rest = { ...result };
+      delete rest.raw;
+      delete rest.cacheKey;
+      return rest;
+    }
+    // 改分状态机在 core/score-edit.ts（纯函数、可单测）；这里只负责取面板输入并判断是否真的改过。
     function applyScoreEdits() {
       const edits = typeof panel.getScoreEdits === "function" ? panel.getScoreEdits() : null;
-      if (!edits || (!Number.isFinite(edits.total) && !edits.subScores)) return;
-      // 批改结果与缓存共享 subScores 引用，先深拷贝再改，避免污染缓存。
-      lastResult = { ...lastResult, subScores: lastResult.subScores.map((item) => ({ ...item })) };
-      if (edits.subScores && edits.subScores.length === lastResult.subScores.length) {
-        edits.subScores.forEach((value, index) => {
-          if (!Number.isFinite(value)) return;
-          const max = Number(lastResult.subScores[index].maxScore) || 999;
-          lastResult.subScores[index].score = Math.min(Math.max(value, 0), max);
-        });
-        lastResult.score = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-      }
-      if (Number.isFinite(edits.total)) {
-        const total = Math.min(Math.max(edits.total, 0), Number(lastResult.maxScore) || 999);
-        if (lastResult.subScores.length) {
-          const currentSum = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-          if (currentSum > 0) {
-            lastResult.subScores.forEach((item) => {
-              const max = Number(item.maxScore) || 999;
-              item.score = Math.min(Math.max(Number(item.score || 0) * total / currentSum, 0), max);
-            });
-            const newSum = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-            const diff = Math.round((total - newSum) * 10) / 10;
-            if (diff !== 0 && lastResult.subScores.length) {
-              const last = lastResult.subScores[lastResult.subScores.length - 1];
-              last.score = Math.min(Math.max(Math.round((Number(last.score || 0) + diff) * 10) / 10, 0), Number(last.maxScore) || 999);
-            }
-          }
-        }
-        lastResult.score = total;
-      }
+      const next = applyScoreEdit(lastResult, edits);
+      if (next === lastResult) return false;
+      lastResult = next;
+      return true;
     }
     async function submitResult(options = {}) {
       // 两种失败原因分开说：「没进阅卷页」和「还没批改」是两件事。
@@ -6486,7 +6912,9 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       }
       submitting = true;
       try {
-        applyScoreEdits();
+        const edited = applyScoreEdits();
+        // 提交前把最终分数回显一次：保证「面板上看到的」就是「待会写进去的」。
+        if (edited && lastResult) panel.setResult(lastResult);
         // 提交要等回执、最多几秒，这期间页面可能已经换卷，applyQuestion 会把 lastResult 清空。
         // 先用局部变量抓住这份结果，后面写历史、回缓存都只认它。
         const submittedResult = lastResult;
@@ -6521,8 +6949,9 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
         const observed = hookActive();
         const signal = observed ? await waitCommitSignal(2500) : null;
-        // 回执丢了不代表没提交：再看一眼卷子有没有真的换，避免误报失败后老师重复提交。
-        const changed = observed && !signal ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
+        // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
+        // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
+        const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
         const verdict = judgeSubmit(observed, signal, changed);
         if (!verdict.ok) {
           panel.showError(verdict.reason);
@@ -6531,7 +6960,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         // 提交即人工确认：需复核的条目顺手标记已复核，复核队列不会越积越长。
         const history = loadHistory().map((entry) => {
           if (entry.id !== lastHistoryId) return entry;
-          const patch = { ...entry, result: submittedResult, submitted: true, submitConfirmed: verdict.confirmed };
+          const patch = { ...entry, result: historyResult(submittedResult), submitted: true, submitConfirmed: verdict.confirmed };
           if (submittedResult?.needsReview && !entry.reviewedAt) {
             patch.reviewedAt = Date.now();
             patch.reviewNote = entry.reviewNote || "\u63D0\u4EA4\u65F6\u81EA\u52A8\u6807\u8BB0";
@@ -6562,6 +6991,8 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                 question: {
                   ...entry.question,
                   recordId: record.id,
+                  // 按分数推测出来的记录要留痕：定位前必须让老师确认，否则可能跳到别人的卷子。
+                  recordInferred: record.inferred === true,
                   // 学号是定位的钥匙：观察器漏了首份卷时靠这里补上。
                   identity: {
                     ...identity,
@@ -6614,6 +7045,10 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       }
       if (busy || submitting) {
         panel.toast("\u6B63\u5728\u5904\u7406\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+        return;
+      }
+      // 提交时按分数猜出来的记录：定位即换卷，猜错就是别人的卷子，必须人工确认一次。
+      if (entry?.question?.recordInferred && !window.confirm("\u8FD9\u6761\u8BB0\u5F55\u7684\u5377\u5B50\u662F\u6309\u5206\u6570\u63A8\u6D4B\u5339\u914D\u7684\uFF0C\u53EF\u80FD\u4E0D\u662F\u8FD9\u4F4D\u5B66\u751F\u3002\u4ECD\u8981\u5B9A\u4F4D\uFF1F")) {
         return;
       }
       const doc = markingDoc || await waitForMarkingDocument(6e3);
@@ -6797,8 +7232,11 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       // 题号口径会从 DOM 的 43(1) 变成接口的 43,1，归一后再比，别把同一道题判成换卷。
       const topicOf = (value) => (typeof rubricTopicKey === "function" ? rubricTopicKey(value) : String(value || ""));
       if (topicOf(a.questionId) !== topicOf(b.questionId)) return false;
-      if ((a.images || []).length !== (b.images || []).length) return false;
       if (a.scanRecordId && b.scanRecordId && a.scanRecordId !== b.scanRecordId) return false;
+      // 两边都有 scanRecordId 且相同：确定是同一份卷。此时图片集合抖动（懒加载、轮播、缩略图隐藏）
+      // 不能被判成换卷，否则老师刚批完的结果会被观察器的一次刷新清空。
+      if (a.scanRecordId && b.scanRecordId) return true;
+      if ((a.images || []).length !== (b.images || []).length) return false;
       const key = (url) => resourceKey(url) || url;
       const left = (a.images || []).map(key).sort().join("|");
       const right = (b.images || []).map(key).sort().join("|");

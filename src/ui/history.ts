@@ -22,7 +22,17 @@
   function normalizeHistoryEntries(entries) {
     return (Array.isArray(entries) ? entries : []).map((entry) => {
       if (!entry || !entry.question) return null;
-      if (entry.result && typeof entry.result === "object") return entry;
+      if (entry.result && typeof entry.result === "object") {
+        // result 存在但可能缺数组字段（早期版本写过精简结果）：补成空数组，渲染才不会抛错。
+        return {
+          ...entry,
+          result: {
+            ...entry.result,
+            subScores: Array.isArray(entry.result.subScores) ? entry.result.subScores : [],
+            reviewReasons: Array.isArray(entry.result.reviewReasons) ? entry.result.reviewReasons : []
+          }
+        };
+      }
       return {
         ...entry,
         result: {

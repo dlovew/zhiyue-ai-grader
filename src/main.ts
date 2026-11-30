@@ -135,7 +135,8 @@
         return probeThinking(draft.pipeline.vlm);
       },
       onImport: (data) => {
-        config = merge(DEFAULT_CONFIG, data.config);
+        // 导入先规整再落盘：备份里的 null / 数字 endpoint 不能把默认配置覆盖成不可用状态。
+        config = sanitizeConfig(data.config);
         saveConfig(config);
         if (isRecord(data.keys)) savePlatformKeys(data.keys);
         if (isRecord(data.models)) savePlatformModels(data.models);
@@ -182,11 +183,16 @@
     });
     const historyPanel = new HistoryPanel({
       onExport: (kind) => {
-        downloadText(
-          exportFilename(kind),
-          kind === "csv" ? toCsv(loadHistory()) : toHtml(loadHistory()),
-          kind === "csv" ? "text/csv;charset=utf-8" : "text/html;charset=utf-8"
-        );
+        try {
+          downloadText(
+            exportFilename(kind),
+            kind === "csv" ? toCsv(loadHistory()) : toHtml(loadHistory()),
+            kind === "csv" ? "text/csv;charset=utf-8" : "text/html;charset=utf-8"
+          );
+        } catch (error) {
+          // 旧记录可能缺字段：toCsv/toHtml 内部已兜底，这里只防最后一层意外。
+          panel.toast(`\u5BFC\u51FA\u5931\u8D25\uFF1A${error instanceof Error ? error.message : "\u8BB0\u5F55\u683C\u5F0F\u5F02\u5E38"}`);
+        }
       },
       onClear: () => {
         clearHistory();
@@ -216,10 +222,21 @@
       updateProgress();
     });
     panel.setCache(pipelineLabel(config));
-    if (validateConfig(config).length > 0) {
+    if (configErrors(config).length > 0) {
       panel.setSubtitle("\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u5B8C\u6210\u914D\u7F6E");
     }
+    // 先清空徽标：本轮要不要检查由 runUpdateCheck 按间隔决定，未检查时不能谎称「已是最新版本」。
+    panel.clearUpdate();
+    // 启动按「检查间隔」走：设置里的间隔小时数必须真的生效，不能每次刷新页面都请求一次。
     void runUpdateCheck(false);
+    // 校验只用来提示，绝不能让启动流程挂掉：坏配置下至少要保证设置面板还能打开。
+    function configErrors(target) {
+      try {
+        return validateConfig(target);
+      } catch {
+        return ["\u914D\u7F6E\u683C\u5F0F\u5F02\u5E38\uFF0C\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u91CD\u65B0\u4FDD\u5B58"];
+      }
+    }
     async function testService(draft) {
       const serviceLimiter = buildLimiter(draft);
       draft.pipeline.vlm.thinkingMode = normalizeThinkingMode(draft.pipeline.thinkingMode !== void 0 ? draft.pipeline.thinkingMode : draft.pipeline.disableThinking);
@@ -229,21 +246,28 @@
     }
     async function runUpdateCheck(force = false, fromSettings = false, draft = null) {
       const active = draft || config;
-      if (!force && !shouldCheckUpdate(active)) return null;
-      if (!draft) {
-        active.ota.lastCheckAt = Date.now();
-        saveConfig(active);
+      if (!force && !shouldCheckUpdate(active)) {
+        // 跳过检查时清空徽标：既不能停在「检查中…」，也不能谎称「已是最新版本」。
+        panel.clearUpdate();
+        return null;
       }
+      panel.setUpdate("checking");
       try {
         const result = await checkForUpdate(active.ota.source, ZYGR_VERSION);
+        // 成功拿到结果后才记时间：失败不占用检查间隔，下次刷新还能重试。
+        if (!draft) {
+          active.ota.lastCheckAt = Date.now();
+          saveConfig(active);
+        }
         const visible = updateIsVisible(result, active.ota.skipVersion);
+        panel.setUpdate(visible ? result.latestVersion : null, visible ? (result.downloadUrl || result.releaseUrl) : "");
         if (visible) {
-          panel.setUpdate(result.latestVersion, result.downloadUrl || result.releaseUrl);
           panel.toast(`\u53D1\u73B0\u65B0\u7248\u672C v${result.latestVersion}\uFF0C\u53EF\u70B9\u51FB\u9762\u677F\u300C\u65B0\u7248\u672C\u300D\u4E0B\u8F7D`);
         }
         settingsPanel?.setUpdateResult(visible ? result : { ...result, available: false });
         return result;
       } catch (error) {
+        panel.setUpdate("failed");
         if (fromSettings) throw error;
         return null;
       }
@@ -271,7 +295,7 @@
         saveConfig(config);
         panel.toast(`\u5DF2\u6309\u9875\u9762\u540C\u6B65\u6EE1\u5206\uFF1A${scoreCheck.maxScore} \u5206`);
       }
-      const errors = validateConfig(config);
+      const errors = configErrors(config);
       if (errors.length > 0) {
         panel.showError(`${errors[0]}\uFF08\u8BF7\u70B9\u51FB\u300C\u8BBE\u7F6E\u300D\u624B\u52A8\u4FEE\u6539\uFF09`);
         return false;
@@ -316,7 +340,7 @@
           id: regradeTarget?.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           createdAt: regradeTarget?.createdAt || Date.now(),
           question: historyQuestion(currentQuestion),
-          result,
+          result: historyResult(result),
           submitted: false
         };
         lastHistoryId = historyEntry.id;
@@ -402,38 +426,21 @@
         imageKeys: (question.images || []).map(stableImageKey)
       };
     }
+    // 历史只留展示需要的字段：模型原文（raw）与会话内用的 cacheKey 存进去只会白占配额、拖慢每次读取。
+    function historyResult(result) {
+      if (!isRecord(result)) return result;
+      const rest = { ...result };
+      delete rest.raw;
+      delete rest.cacheKey;
+      return rest;
+    }
+    // 改分状态机在 core/score-edit.ts（纯函数、可单测）；这里只负责取面板输入并判断是否真的改过。
     function applyScoreEdits() {
       const edits = typeof panel.getScoreEdits === "function" ? panel.getScoreEdits() : null;
-      if (!edits || (!Number.isFinite(edits.total) && !edits.subScores)) return;
-      // 批改结果与缓存共享 subScores 引用，先深拷贝再改，避免污染缓存。
-      lastResult = { ...lastResult, subScores: lastResult.subScores.map((item) => ({ ...item })) };
-      if (edits.subScores && edits.subScores.length === lastResult.subScores.length) {
-        edits.subScores.forEach((value, index) => {
-          if (!Number.isFinite(value)) return;
-          const max = Number(lastResult.subScores[index].maxScore) || 999;
-          lastResult.subScores[index].score = Math.min(Math.max(value, 0), max);
-        });
-        lastResult.score = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-      }
-      if (Number.isFinite(edits.total)) {
-        const total = Math.min(Math.max(edits.total, 0), Number(lastResult.maxScore) || 999);
-        if (lastResult.subScores.length) {
-          const currentSum = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-          if (currentSum > 0) {
-            lastResult.subScores.forEach((item) => {
-              const max = Number(item.maxScore) || 999;
-              item.score = Math.min(Math.max(Number(item.score || 0) * total / currentSum, 0), max);
-            });
-            const newSum = lastResult.subScores.reduce((sum, item) => sum + Number(item.score || 0), 0);
-            const diff = Math.round((total - newSum) * 10) / 10;
-            if (diff !== 0 && lastResult.subScores.length) {
-              const last = lastResult.subScores[lastResult.subScores.length - 1];
-              last.score = Math.min(Math.max(Math.round((Number(last.score || 0) + diff) * 10) / 10, 0), Number(last.maxScore) || 999);
-            }
-          }
-        }
-        lastResult.score = total;
-      }
+      const next = applyScoreEdit(lastResult, edits);
+      if (next === lastResult) return false;
+      lastResult = next;
+      return true;
     }
     async function submitResult(options = {}) {
       // 两种失败原因分开说：「没进阅卷页」和「还没批改」是两件事。
@@ -453,7 +460,9 @@
       }
       submitting = true;
       try {
-        applyScoreEdits();
+        const edited = applyScoreEdits();
+        // 提交前把最终分数回显一次：保证「面板上看到的」就是「待会写进去的」。
+        if (edited && lastResult) panel.setResult(lastResult);
         // 提交要等回执、最多几秒，这期间页面可能已经换卷，applyQuestion 会把 lastResult 清空。
         // 先用局部变量抓住这份结果，后面写历史、回缓存都只认它。
         const submittedResult = lastResult;
@@ -488,8 +497,9 @@
         // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
         const observed = hookActive();
         const signal = observed ? await waitCommitSignal(2500) : null;
-        // 回执丢了不代表没提交：再看一眼卷子有没有真的换，避免误报失败后老师重复提交。
-        const changed = observed && !signal ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
+        // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
+        // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
+        const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
         const verdict = judgeSubmit(observed, signal, changed);
         if (!verdict.ok) {
           panel.showError(verdict.reason);
@@ -498,7 +508,7 @@
         // 提交即人工确认：需复核的条目顺手标记已复核，复核队列不会越积越长。
         const history = loadHistory().map((entry) => {
           if (entry.id !== lastHistoryId) return entry;
-          const patch = { ...entry, result: submittedResult, submitted: true, submitConfirmed: verdict.confirmed };
+          const patch = { ...entry, result: historyResult(submittedResult), submitted: true, submitConfirmed: verdict.confirmed };
           if (submittedResult?.needsReview && !entry.reviewedAt) {
             patch.reviewedAt = Date.now();
             patch.reviewNote = entry.reviewNote || "\u63D0\u4EA4\u65F6\u81EA\u52A8\u6807\u8BB0";
@@ -529,6 +539,8 @@
                 question: {
                   ...entry.question,
                   recordId: record.id,
+                  // 按分数推测出来的记录要留痕：定位前必须让老师确认，否则可能跳到别人的卷子。
+                  recordInferred: record.inferred === true,
                   // 学号是定位的钥匙：观察器漏了首份卷时靠这里补上。
                   identity: {
                     ...identity,
@@ -581,6 +593,10 @@
       }
       if (busy || submitting) {
         panel.toast("\u6B63\u5728\u5904\u7406\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+        return;
+      }
+      // 提交时按分数猜出来的记录：定位即换卷，猜错就是别人的卷子，必须人工确认一次。
+      if (entry?.question?.recordInferred && !window.confirm("\u8FD9\u6761\u8BB0\u5F55\u7684\u5377\u5B50\u662F\u6309\u5206\u6570\u63A8\u6D4B\u5339\u914D\u7684\uFF0C\u53EF\u80FD\u4E0D\u662F\u8FD9\u4F4D\u5B66\u751F\u3002\u4ECD\u8981\u5B9A\u4F4D\uFF1F")) {
         return;
       }
       const doc = markingDoc || await waitForMarkingDocument(6e3);
@@ -764,8 +780,11 @@
       // 题号口径会从 DOM 的 43(1) 变成接口的 43,1，归一后再比，别把同一道题判成换卷。
       const topicOf = (value) => (typeof rubricTopicKey === "function" ? rubricTopicKey(value) : String(value || ""));
       if (topicOf(a.questionId) !== topicOf(b.questionId)) return false;
-      if ((a.images || []).length !== (b.images || []).length) return false;
       if (a.scanRecordId && b.scanRecordId && a.scanRecordId !== b.scanRecordId) return false;
+      // 两边都有 scanRecordId 且相同：确定是同一份卷。此时图片集合抖动（懒加载、轮播、缩略图隐藏）
+      // 不能被判成换卷，否则老师刚批完的结果会被观察器的一次刷新清空。
+      if (a.scanRecordId && b.scanRecordId) return true;
+      if ((a.images || []).length !== (b.images || []).length) return false;
       const key = (url) => resourceKey(url) || url;
       const left = (a.images || []).map(key).sort().join("|");
       const right = (b.images || []).map(key).sort().join("|");

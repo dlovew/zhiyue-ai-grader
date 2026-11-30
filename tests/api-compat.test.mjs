@@ -60,12 +60,13 @@ function loadCore() {
     'src/core/cache.ts',
     'src/core/submit.ts',
     'src/core/export.ts',
+    'src/core/score-edit.ts',
     'src/core/prompt.ts',
     'src/core/parse.ts'
   ];
   const code = files.map((rel) => readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n')).join('\n');
   vm.createContext(context);
-  vm.runInContext(`${code}\n;globalThis.__core = { CacheStore, makeGradeCacheKey, compactCacheResult, stableImageKey, parseGrade, looksLikeVisionFailure, isVisionBlockedResult, buildGradingPrompt, PROMPT_VERSION, OUTPUT_MODES, normalizeOutputMode, resolveImageOptions, SUBJECT_IMAGE_PROFILES, loadConfig, loadUsageStats, recordUsage, DEFAULT_CONFIG, STORAGE_KEYS, toCsv, toHtml, summarizeEntries, summaryText, entryUsage, entryElapsed, entryHitText, judgeSubmit };`, context);
+  vm.runInContext(`${code}\n;globalThis.__core = { CacheStore, makeGradeCacheKey, compactCacheResult, stableImageKey, parseGrade, looksLikeVisionFailure, isVisionBlockedResult, buildGradingPrompt, PROMPT_VERSION, OUTPUT_MODES, normalizeOutputMode, resolveImageOptions, SUBJECT_IMAGE_PROFILES, loadConfig, sanitizeConfig, loadUsageStats, recordUsage, DEFAULT_CONFIG, STORAGE_KEYS, toCsv, toHtml, summarizeEntries, summaryText, entryUsage, entryElapsed, entryHitText, judgeSubmit, shouldProbePaperChange, applyScoreEdit, distributeScoreTotal };`, context);
   return { core: context.__core, store };
 }
 
@@ -128,7 +129,7 @@ function splitCsvLine(line) {
   return line.match(/"(?:[^"]|"")*"/g) || [];
 }
 
-test('批改结果分数可编辑且提交前应用手动改分', () => {
+test('批改结果分数可编辑，改分状态机已接线', () => {
   const built = readFileSync(join(root, 'dist', '智阅批改助手.user.js'), 'utf8');
   assert.match(built, /zp-total/);
   assert.match(built, /zp-subinput/);
@@ -136,7 +137,115 @@ test('批改结果分数可编辑且提交前应用手动改分', () => {
   assert.match(built, /applyScoreEdits\(\)/);
   // 提交等待回执期间页面可能换卷、lastResult 会被清空，写历史必须用先抓下来的局部快照
   assert.match(built, /const submittedResult = lastResult;/);
-  assert.match(built, /result: submittedResult, submitted: true/);
+  // 历史入库前裁掉 raw/cacheKey
+  assert.match(built, /result: historyResult\(submittedResult\), submitted: true/);
+  // 提交前回显最终分数：看到的必须就是写进去的
+  assert.match(built, /if \(edited && lastResult\) panel\.setResult\(lastResult\)/);
+  const panel = readSource('src/ui/panel.ts');
+  assert.match(panel, /totalDirty: Boolean\(this\.scoreDirty\.total\)/);
+  assert.match(panel, /lastEdited = "sub"/);
+});
+
+function scoreEditSample() {
+  return {
+    score: 10,
+    maxScore: 14,
+    subScores: [
+      { label: '1', score: 5, maxScore: 7, reason: '' },
+      { label: '2', score: 5, maxScore: 7, reason: '' }
+    ]
+  };
+}
+
+test('改分：只改小题时总分跟随小题合计，不被旧总分缩放', () => {
+  const { core } = loadCore();
+  const result = scoreEditSample();
+  const next = core.applyScoreEdit(result, {
+    total: 10,
+    totalDirty: false,
+    subScores: [7, 5],
+    subDirty: true,
+    lastEdited: 'sub'
+  });
+  assert.equal(next.subScores[0].score, 7);
+  assert.equal(next.subScores[1].score, 5);
+  assert.equal(next.score, 12);
+  // 原结果不能就地修改：批改结果与缓存共享 subScores 引用
+  assert.equal(result.subScores[0].score, 5);
+});
+
+test('改分：只改总分按比例分摊，小题全 0 时按满分比例分摊', () => {
+  const { core } = loadCore();
+  const scaled = core.applyScoreEdit(scoreEditSample(), {
+    total: 6,
+    totalDirty: true,
+    subScores: [5, 5],
+    subDirty: false,
+    lastEdited: 'total'
+  });
+  assert.equal(scaled.score, 6);
+  assert.equal(scaled.subScores.reduce((sum, item) => sum + item.score, 0), 6);
+
+  const zeros = core.applyScoreEdit({
+    score: 0,
+    maxScore: 10,
+    subScores: [{ label: '1', score: 0, maxScore: 5 }, { label: '2', score: 0, maxScore: 5 }]
+  }, {
+    total: 8,
+    totalDirty: true,
+    subScores: [0, 0],
+    subDirty: false,
+    lastEdited: 'total'
+  });
+  assert.equal(zeros.score, 8);
+  assert.deepEqual(zeros.subScores.map((item) => item.score), [4, 4]);
+});
+
+test('改分：小题与总分都改过时听最后一次编辑', () => {
+  const { core } = loadCore();
+  const subLast = core.applyScoreEdit(scoreEditSample(), {
+    total: 10,
+    totalDirty: true,
+    subScores: [7, 5],
+    subDirty: true,
+    lastEdited: 'sub'
+  });
+  assert.equal(subLast.score, 12);
+  assert.equal(subLast.subScores[0].score, 7);
+
+  const totalLast = core.applyScoreEdit(scoreEditSample(), {
+    total: 10,
+    totalDirty: true,
+    subScores: [7, 5],
+    subDirty: true,
+    lastEdited: 'total'
+  });
+  assert.equal(totalLast.score, 10);
+  assert.equal(totalLast.subScores.reduce((sum, item) => sum + item.score, 0), 10);
+});
+
+test('改分：清空输入不当 0，未修改时原样返回', () => {
+  const { core } = loadCore();
+  const empty = core.applyScoreEdit(scoreEditSample(), {
+    total: null,
+    totalDirty: true,
+    subScores: [null, 5],
+    subDirty: true,
+    lastEdited: 'sub'
+  });
+  assert.equal(empty.subScores[0].score, 5);
+  assert.equal(empty.subScores[1].score, 5);
+  assert.equal(empty.score, 10);
+
+  const untouched = scoreEditSample();
+  const same = core.applyScoreEdit(untouched, {
+    total: 10,
+    totalDirty: false,
+    subScores: [5, 5],
+    subDirty: false,
+    lastEdited: ''
+  });
+  assert.equal(same, untouched);
 });
 
 test('双评第二遍先查缓存再取图，命中后不再下载图片', () => {
@@ -244,6 +353,11 @@ test('版本号只有 version.json 一个来源', () => {
   assert.match(built, /id="zygr-update-badge"/);
   const panel = readSource('src/ui/panel.ts');
   assert.match(panel, /typeof ZYGR_VERSION === "string"/);
+  assert.match(panel, /\\u5DF2\\u662F\\u6700\\u65B0\\u7248/);
+  assert.match(panel, /\\u6709\\u66F4\\u65B0/);
+  const main = readSource('src/main.ts');
+  assert.match(main, /panel\.setUpdate\("checking"\)/);
+  assert.match(main, /panel\.setUpdate\(visible \? result\.latestVersion : null/);
   const readme = readSource('README.md');
   assert.match(readme, new RegExp(`- 版本：\`${VERSION.replace(/\./g, '\\.')}\``));
   assert.match(readme, new RegExp(`面板标题右侧.*v${VERSION.replace(/\./g, '\\.')}`));
@@ -1372,6 +1486,8 @@ test('换卷判定容忍 scanRecordId 晚到', () => {
   const main = readSource('src/main.ts');
   // 一边为空时不能判换卷，否则批改结果会被后补的接口身份清掉
   assert.match(main, /if \(a\.scanRecordId && b\.scanRecordId && a\.scanRecordId !== b\.scanRecordId\) return false;/);
+  // 两边身份相同就是同一份卷：图片集合抖动（懒加载/轮播）不能把已批结果清掉
+  assert.match(main, /if \(a\.scanRecordId && b\.scanRecordId\) return true;/);
   // 作答图按去签名后的 key 比对，不靠张数
   assert.match(main, /const key = \(url\) => resourceKey\(url\) \|\| url;/);
   assert.match(main, /if \(samePaper\(currentQuestion, question\)\) return;/);
@@ -1853,6 +1969,10 @@ test('历史里的坏记录不会让面板打不开', () => {
   assert.equal(fixed[1].result.reviewReasons[0], '\u5206\u6570\u4E22\u5931');
   assert.equal(fixed[2].result.score, 1);
   assert.equal(fixed[2].result.needsReview, false);
+  // result 存在但缺数组字段时补成空数组，渲染层才不会抛错
+  assert.equal(Array.isArray(fixed[2].result.subScores), true);
+  assert.equal(fixed[2].result.subScores.length, 0);
+  assert.equal(fixed[2].result.reviewReasons.length, 0);
   assert.equal(normalize(null).length, 0);
 });
 
@@ -1995,4 +2115,255 @@ test('复核队列：定位后重批更新原记录、换卷与提交后退出�
   assert.match(main, /reviewedAt: void 0,\s*\n\s*reviewNote: void 0/);
   assert.match(main, /lastResult = null;\s*\n\s*\/\/ 这份已提交，重批归属到此结束；下一份若来自队列，jumpToHistory 会重新设置。\s*\n\s*regradeTargetId = "";/);
   assert.match(main, /if \(!fromQueue\) reviewQueueActive = false;/);
+});
+
+test('旧历史记录（result 为空或缺数组字段）导出不再抛错', () => {
+  const { core } = loadCore();
+  const legacy = [
+    { id: 'x', createdAt: Date.now(), question: { questionId: 'Q1', maxScore: 5 }, result: null },
+    { id: 'y', createdAt: Date.now(), question: { questionId: 'Q2', maxScore: 3 }, result: { score: 1 } }
+  ];
+  const csv = core.toCsv(legacy);
+  assert.match(csv, /Q1/);
+  assert.match(csv, /Q2/);
+  assert.match(csv, /分数丢失/);
+  const html = core.toHtml(legacy);
+  assert.match(html, /Q1/);
+  assert.match(html, /Q2/);
+});
+
+test('CSV 导出对公式前缀做转义，防止 Excel 执行模型生成的评语', () => {
+  const { core } = loadCore();
+  const csv = core.toCsv([{
+    id: 'z',
+    createdAt: Date.now(),
+    question: { questionId: 'Q' },
+    result: {
+      pipeline: 'vlm',
+      model: 'm',
+      status: 'legible',
+      score: 0,
+      maxScore: 1,
+      subScores: [],
+      reviewReasons: [],
+      reason: '=SUM(A1:A9)',
+      needsReview: false
+    }
+  }]);
+  assert.match(csv, /"'=SUM/);
+});
+
+test('损坏配置导入后仍能启动：null 与错误类型回退默认值', () => {
+  const { core } = loadCore();
+  const broken = core.sanitizeConfig({
+    version: 1,
+    pipeline: { vlm: null },
+    context: { maxScore: '6', answer: 5 },
+    historyLimit: null,
+    ota: { enabled: 'yes' }
+  });
+  assert.equal(typeof broken.pipeline.vlm.endpoint, 'string');
+  assert.equal(broken.pipeline.vlm.endpoint, '');
+  assert.equal(broken.context.maxScore, 6);
+  assert.equal(broken.context.answer, '');
+  assert.equal(broken.historyLimit, core.DEFAULT_CONFIG.historyLimit);
+  assert.equal(broken.ota.enabled, true);
+  assert.equal(broken.version, 1);
+  // 旧版裁切开关这类未知键不能进配置
+  const legacy = core.sanitizeConfig({ version: 1, image: { cropToAnswer: true, maxEdge: 1024 } });
+  assert.equal('cropToAnswer' in legacy.image, false);
+  assert.equal(legacy.image.maxEdge, 1024);
+  // 规整后的配置必须能通过校验而不抛错
+  assert.doesNotThrow(() => core.sanitizeConfig({ pipeline: null }).pipeline.vlm.endpoint.trim());
+});
+
+test('提交回执三态：无法识别按未确认处理，只有明确失败才报拒绝', () => {
+  const { core } = loadCore();
+  const unknown = core.judgeSubmit(true, { ok: false, unknown: true, result: '' }, false);
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.reason, /回执无法识别/);
+  // 无法识别但卷子已经换了：说明分数确实落库，按未确认成功处理
+  const inferred = core.judgeSubmit(true, { ok: false, unknown: true, result: 'ok' }, true);
+  assert.equal(inferred.ok, true);
+  assert.equal(inferred.inferred, true);
+  // 平台明确说失败时不看换卷
+  const rejected = core.judgeSubmit(true, { ok: false, failed: true, result: 'fail' }, true);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason, /平台拒绝提交/);
+});
+
+test('提交回执解析兼容 result/success/code 三种写法', () => {
+  const hook = loadHook();
+  hook.pushCommitSignal('ok');
+  assert.equal(hook.commitFeed.last.ok, true);
+  hook.pushCommitSignal('fail');
+  assert.equal(hook.commitFeed.last.failed, true);
+  hook.pushCommitSignal('');
+  assert.equal(hook.commitFeed.last.unknown, true);
+
+  hook.handleHookResponse('/api/commitTopic/commit', '{"result":"ok"}');
+  assert.equal(hook.commitFeed.last.ok, true);
+  hook.handleHookResponse('/api/commitTopic/commit', '{"success":1}');
+  assert.equal(hook.commitFeed.last.ok, true);
+  hook.handleHookResponse('/api/commitTopic/commit', '{"code":0}');
+  assert.equal(hook.commitFeed.last.ok, true);
+});
+
+test('小题编号只在完整覆盖 1..n 时才左移', () => {
+  const { core } = loadCore();
+  const subs = [{ label: '第1空', maxScore: 2 }, { label: '第2空', maxScore: 3 }];
+  // 只返回一个 i=1：可能本来指第 2 题，不能左移成第 1 题
+  const single = core.parseGrade('{"s":"l","sc":2,"sub":[{"i":1,"sc":2}]}', 5, subs);
+  assert.equal(single.subScores.length, 1);
+  assert.equal(single.subScores[0].label, '第2空');
+});
+
+test('模型正常批改但评语里引用了「无法查看图片」时不被判成能力问题', () => {
+  const { core } = loadCore();
+  const grade = {
+    status: 'legible',
+    score: 4,
+    subScores: [{ label: '1', score: 4, maxScore: 5 }],
+    reason: '学生写「无法查看图片」，但解答正确'
+  };
+  assert.equal(core.isVisionBlockedResult(grade, '{"s":"l","sc":4}'), false);
+});
+
+test('缓存天数填 0/负数不会把缓存清空，诊断字段随缓存保留', () => {
+  const { core } = loadCore();
+  const cache = new core.CacheStore(0, 100);
+  assert.equal(cache.ttlDays, 1);
+  cache.set('k', { score: 3, maxScore: 5, subScores: [], reviewReasons: [], truncated: true });
+  assert.equal(cache.get('k').score, 3);
+  assert.equal(cache.get('k').truncated, true);
+  cache.clear();
+  const negative = new core.CacheStore(-5, 100);
+  assert.equal(negative.ttlDays, 1);
+  negative.clear();
+});
+
+test('评分标准清理能剥掉带开场白的围栏，并提示分值之和不符', () => {
+  const code = readSource('src/core/rubric-generator.ts');
+  const context = { console: { log() {}, warn() {}, error() {} } };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(`${code}\n;globalThis.__gen = { cleanRubricText, rubricScoreSumWarning };`, context);
+  const cleaned = context.__gen.cleanRubricText('好的，以下是评分标准：\n```text\n一、得分点\n```\n以上。');
+  assert.equal(cleaned, '一、得分点');
+  const warning = context.__gen.rubricScoreSumWarning('1. 观点正确（2分）\n2. 论据充分（3分）', 6);
+  assert.match(warning, /合计 5 分/);
+  assert.match(warning, /满分 6 分/);
+  assert.equal(context.__gen.rubricScoreSumWarning('1. 观点正确（2分）\n2. 论据充分（4分）', 6), '');
+  // 区间写法不参与求和，避免「每点 1—2 分」被误报
+  assert.equal(context.__gen.rubricScoreSumWarning('1. 每点 1—2 分\n2. 每点 1—2 分', 6), '');
+});
+
+test('标准答案图片处理失败时停止生成，不编造评分标准', async () => {
+  const code = readSource('src/core/rubric-generator.ts');
+  const context = {
+    console: { log() {}, warn() {}, error() {} },
+    prepareImage: async () => null,
+    chatCompletion: async () => '不该被调用',
+    estimateTokens: () => 1
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(`${code}\n;globalThis.__gen = { generateRubric };`, context);
+  await assert.rejects(
+    () => context.__gen.generateRubric(
+      { subject: '地理', questionType: '综合题', question: '分析气候成因', answerImages: ['https://x/a.jpg'] },
+      {},
+      null,
+      {}
+    ),
+    /图片处理失败/
+  );
+});
+
+test('构建清单覆盖 src 下全部模块，且产物可被解析', async () => {
+  const { listSourceModules, checkSources } = await import(pathToFileURL(join(root, 'build.mjs')).href);
+  assert.deepEqual(listSourceModules().filter((rel) => !MODULES.includes(rel)), []);
+  assert.equal(checkSources(), true);
+});
+
+test('未识别回执也会去探一次换卷（否则三态修复在生产里不生效）', () => {
+  const { core } = loadCore();
+  assert.equal(core.shouldProbePaperChange(null), true);
+  assert.equal(core.shouldProbePaperChange({ ok: false, unknown: true, result: 'ok' }), true);
+  // 明确成功/明确失败都不需要再探换卷
+  assert.equal(core.shouldProbePaperChange({ ok: true }), false);
+  assert.equal(core.shouldProbePaperChange({ ok: false, failed: true, result: 'fail' }), false);
+  // 调用链必须真的用上这个判定，而不是只看有没有 signal
+  const main = readSource('src/main.ts');
+  assert.match(main, /const changed = observed && shouldProbePaperChange\(signal\)/);
+  assert.doesNotMatch(main, /const changed = observed && !signal \?/);
+});
+
+test('评分标准生成把「需核对」警告与正文分开返回，不污染批改提示词', async () => {
+  const code = readSource('src/core/rubric-generator.ts');
+  const context = {
+    console: { log() {}, warn() {}, error() {} },
+    prepareImage: async () => null,
+    chatCompletion: async () => '1. 观点正确（2分）\n2. 论据充分（3分）',
+    estimateTokens: () => 1
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(`${code}\n;globalThis.__gen = { generateRubric };`, context);
+  const result = await context.__gen.generateRubric(
+    { subject: '数学', questionType: '填空题', question: '题干', answerText: '参考答案', maxScore: 6 },
+    {},
+    null,
+    {}
+  );
+  assert.equal(result.text.includes('需核对'), false);
+  assert.match(result.warning, /合计 5 分/);
+  // 设置页填入/复制时会剔掉警告行，手工粘过也不会进标准
+  const settings = readSource('src/ui/settings.ts');
+  assert.match(settings, /genRubricText\(\)/);
+  assert.match(settings, /u3010/);
+});
+
+test('OTA 未检查时隐藏徽标，不再谎称已是最新版本', () => {
+  const panel = readSource('src/ui/panel.ts');
+  assert.match(panel, /clearUpdate\(\)/);
+  assert.match(panel, /badge\.hidden = true;/);
+  const main = readSource('src/main.ts');
+  assert.match(main, /panel\.clearUpdate\(\);/);
+  // 检查中只在真的发起检查后显示
+  const checkStart = main.indexOf('async function runUpdateCheck(');
+  const body = main.slice(checkStart, checkStart + 900);
+  assert.ok(body.indexOf('clearUpdate') < body.indexOf('setUpdate("checking")'));
+});
+
+test('提示词固定段不因剔除图片数变化（前缀缓存），兜底数字框先排除分页框', () => {
+  const { core } = loadCore();
+  const question = { questionText: '题干', subQuestions: [] };
+  const context = { question: '', answer: '答案', rubric: '标准', maxScore: 5 };
+  assert.equal(
+    core.buildGradingPrompt(question, context, { outputMode: 'standard' }),
+    core.buildGradingPrompt(question, context, { outputMode: 'standard', removedImages: 3 })
+  );
+  const adapter = readSource('src/adapters/zhixue.ts');
+  assert.match(adapter, /function fallbackScoreInput\(root\)/);
+  assert.match(adapter, /isAuxiliaryInput/);
+  assert.match(adapter, /\[class\*="pagination"\]/);
+});
+
+test('响应里的真实 usage 会回填限流配额，不再只按估算记账', async () => {
+  const { api } = loadModules([{
+    status: 200,
+    responseText: JSON.stringify({
+      choices: [{ message: { content: 'ok' } }],
+      usage: { prompt_tokens: 5000, completion_tokens: 100 }
+    })
+  }]);
+  const limiter = new api.RateLimiter({ maxConcurrent: 1, maxRpm: 60, maxTpm: 1e6 });
+  await api.chatCompletion(
+    { platform: 'custom', endpoint: 'https://example.com/v1/chat/completions', model: 'm', apiKey: 'k' },
+    [{ role: 'user', content: 'hi' }],
+    { rateLimiter: limiter, estimatedTokens: 10 }
+  );
+  assert.equal(limiter.tokens.length, 1);
+  assert.equal(limiter.tokens[0].value, 5100);
 });

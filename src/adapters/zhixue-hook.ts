@@ -108,7 +108,16 @@ function handleHookResponse(url, payload) {
   if (HOOK_COMMIT.test(url)) {
     const result = hookField(body, "result");
     const success = hookField(body, "success");
-    pushCommitSignal(typeof result === "string" ? result : success === true ? "success" : "");
+    const code = hookField(body, "code");
+    // 平台不同版本用 result / success / code 三种写法：统一归一成「成功 / 失败 / 无法识别」。
+    const signal = typeof result === "string" && result.trim()
+      ? result
+      : success === true || success === 1 || success === "1"
+        ? "success"
+        : code !== null && code !== "" && Number(code) === 0
+          ? "success"
+          : "";
+    pushCommitSignal(signal);
     return true;
   }
   // preLoad 的地址里也含 scanrecorddetail，必须先判 next。
@@ -208,7 +217,7 @@ function freshAnswerImages() {
   const urls = [];
   hookUrlsFrom(hookState.current?.topicImageIds, urls);
   if (urls.length === 0) hookUrlsFrom(hookState.current?.paperImgIds, urls);
-  if (urls.length === 0) hookUrlsFrom(hookState.next?.topicImageIds, urls);
+  // 绝不能用 next（preLoad 的下一份卷）兜底：那会把下一位学生的作答图当作当前卷评分。
   return [...new Set(urls)];
 }
 // 进度：markingCount 是已批份数，teacherTodo 是当前小题任务量（真机字段）。

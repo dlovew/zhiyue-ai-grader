@@ -1,6 +1,7 @@
   // src/core/ota.ts
   // 默认走 raw.githubusercontent.com 上的 version.json：不受 GitHub API 匿名限流影响。
-  var DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/dlovew/zhiyue-ai-grader/main/version.json";
+  // 只在这里定义一次来源：默认源以配置里的 DEFAULT_CONFIG.ota.source 为准（config.ts 先加载）。
+var DEFAULT_UPDATE_SOURCE = DEFAULT_CONFIG.ota.source;
   var GITHUB_RATE_LIMIT_MESSAGE = "GitHub API \u9650\u6D41\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u91CC\u628A\u66F4\u65B0\u6E90\u6539\u4E3A raw version.json \u5730\u5740";
 
   function parseVersion(value) {

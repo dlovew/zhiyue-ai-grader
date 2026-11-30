@@ -36,13 +36,16 @@
       }
       const time = this.now();
       this.starts.push(time);
-      this.tokens.push({ at: time, value: estimatedTokens });
+      const slot = { at: time, value: estimatedTokens };
+      this.tokens.push(slot);
       this.active += 1;
+      return slot;
     }
+    // 把本次请求的配额槽交给 task：请求结束后可用响应里的真实 usage 回填，修正估算偏差。
     async run(task, estimatedTokens = 0) {
-      await this.acquire(estimatedTokens);
+      const slot = await this.acquire(estimatedTokens);
       try {
-        return await task();
+        return await task(slot);
       } finally {
         this.active -= 1;
       }

@@ -91,12 +91,11 @@
     });
   }
 
-  function estimateTokens(text, imageCount = 0) {
-    return Math.ceil(text.length / 2) + imageCount * 1e3;
-  }
-
   // 纯文本 token 估算：中日韩汉字、全角标点按 1 token，其余按 4 字符 1 token。
-  // 只给「缓存门槛」提示用，不参与限流预算，避免改变既有发送节奏。
+  // 中文占多数时 text.length/2 会低估约一倍，把 TPM 预算打穿，所以限流与缓存门槛共用这一套口径。
+  function estimateTokens(text, imageCount = 0) {
+    return estimateTextTokens(text) + imageCount * 1e3;
+  }
   function estimateTextTokens(text) {
     const value = String(text || "");
     let wide = 0;
@@ -190,7 +189,7 @@
     const completion = Number(usage.completion_tokens ?? 0) || 0;
     const cached = Number(usage.prompt_cache_hit_tokens ?? details.cached_tokens ?? 0) || 0;
     const reasoning = Number(usage.completion_tokens_details?.reasoning_tokens ?? 0) || 0;
-    if (!prompt && !completion && !cached) return null;
+    if (!prompt && !completion && !cached && !reasoning) return null;
     return { prompt, completion, cached, reasoning };
   }
   async function chatCompletion(service, messages, options = {}) {
@@ -227,7 +226,13 @@
         timeout: options.timeoutMs ?? 12e4
       });
       try {
-        const response = options.rateLimiter ? await options.rateLimiter.run(execute, options.estimatedTokens ?? 0) : await execute();
+        let rateSlot = null;
+        const response = options.rateLimiter
+          ? await options.rateLimiter.run((slot) => {
+            rateSlot = slot;
+            return execute();
+          }, options.estimatedTokens ?? 0)
+          : await execute();
         const body = parseJsonResponse(response.responseText);
         // 有些网关用 HTTP 200 返回错误体，必须显式识别，否则会被误报成「缺少文本内容」。
         if (body?.error && !extractContent(body)) {
@@ -239,9 +244,14 @@
         }
         const content = extractContent(body);
         // usage 是响应自带字段，读取它不会产生任何额外 token。
+        const usage = extractUsage(body);
+        // 用真实用量回填本次请求的限流配额：只按估算预留，估高会白等、估低会打穿 TPM。
+        if (rateSlot && usage && Number(usage.prompt) > 0) {
+          rateSlot.value = Number(usage.prompt) + Number(usage.completion || 0);
+        }
         if (typeof options.onUsage === "function") {
           try {
-            options.onUsage(extractUsage(body));
+            options.onUsage(usage);
           } catch { /* 回调异常不影响批改 */ }
         }
         // 思考占满输出预算时正文会被截断：有正文就交给上层「按已产出内容捞分 + 强制人工复核」，

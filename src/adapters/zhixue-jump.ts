@@ -235,9 +235,15 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     const page = await jumpFetchMarkedPage(win, origin, markingPaperId, topicNumStr, 0);
     let hit = userCode ? page.list.find((item) => item && String(item.userCode) === userCode) : null;
     let inferred = false;
+    // 学号缺失才按分数猜，且只在「唯一命中」时采用：多条同分无法区分，猜错就是别人的卷子。
     if (!hit && Number.isFinite(Number(expectedScore))) {
-      hit = page.list.slice(0, 3).find((item) => item && item.id && Math.abs(Number(item.totalScore) - Number(expectedScore)) < 0.05) || null;
-      inferred = Boolean(hit);
+      const candidates = page.list
+        .slice(0, 3)
+        .filter((item) => item && item.id && Math.abs(Number(item.totalScore) - Number(expectedScore)) < 0.05);
+      if (candidates.length === 1) {
+        hit = candidates[0];
+        inferred = true;
+      }
     }
     if (!hit) return null;
     const resolvedUser = String(hit.userCode || userCode || "");
