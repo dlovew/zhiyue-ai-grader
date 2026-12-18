@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
-// @version      1.4.0
-// @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
+// @version      1.5.0
+// @description  智学网 / 九科星阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
 // @match        *://*.zhixue.com/*
+// @match        *://marking.jkxjxw.com/*
+// @match        *://jxp.jkxjxw.com/exam-marking/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -19,7 +21,7 @@
 // ==/UserScript==
 "use strict";
 (() => {
-var ZYGR_VERSION = "1.4.0";
+var ZYGR_VERSION = "1.5.0";
   // src/adapters/zhixue.ts
   var SELECTORS = {
     answerImage: 'div[name="topicImg"] img',
@@ -1040,6 +1042,590 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     return null;
   }
 }
+// src/adapters/jiukexing.ts
+// 九科星考试阅卷（marking.jkxjxw.com / jxp.jkxjxw.com/exam-marking）：
+// Vue SPA，答卷与评分项来自页面 Vue 组件；填分前必须处于「键盘打分」并关闭「自动提交」，
+// 提交时接管原生 submitScore 回执，确认 code === 0 才算保存成功。
+var JIUKEXING_SELECTORS = {
+  ANSWER_IMAGE: ".examText .imgBG img",
+  SCORE_INPUT: ".quesGrade .input_btn",
+  SUBMIT_BUTTON: ".submitbtn",
+  MAIN_CONTAINER: ".MTcontainer_content",
+  AUTO_SUBMIT: '.MTcontainer_content .autosubmit input[type="checkbox"]'
+};
+
+var jkxPendingScores = null;
+var jkxCollectedPaper = null;
+var jkxSubmittedPaper = null;
+var jkxSubmitting = false;
+var jkxLastFillError = "";
+var jkxLastSubmitError = "";
+var jkxRecoverableRejection = null;
+var jkxRefreshRecoveryCount = 0;
+
+function isJiukexingPlatform() {
+  const hostname = window.location.hostname;
+  return hostname === "marking.jkxjxw.com" || hostname === "jxp.jkxjxw.com";
+}
+
+function jkxMarkingRoute() {
+  const { hostname, pathname } = window.location;
+  const route = hostname === "jxp.jkxjxw.com" ? pathname.slice("/exam-marking".length) : pathname;
+  return route.replace(/\/$/, "");
+}
+
+function jkxIsRegradeMode() {
+  const page = jkxFindPage();
+  return jkxMarkingRoute() === "/reviewMarking" || page?.oldornew === "old";
+}
+
+// 遍历 #app 的 Vue 组件树，找到承载当前答卷与评分项的原生页面组件。
+function jkxFindPage() {
+  if (!isJiukexingPlatform() || !["/marking", "/reviewMarking"].includes(jkxMarkingRoute())) return null;
+  const root = document.querySelector("#app");
+  const queue = [root?.__vue__];
+  const seen = new Set();
+  while (queue.length) {
+    const page = queue.shift();
+    if (!page || seen.has(page)) continue;
+    seen.add(page);
+    if (Array.isArray(page.getGradeList) && Array.isArray(page.imgsList)
+      && page.markingNow && typeof page.submit === "function" && typeof page.changePaper === "function") {
+      return page;
+    }
+    if (Array.isArray(page.$children)) queue.push(...page.$children);
+  }
+  return null;
+}
+
+function jkxTaskIdentifier() {
+  const page = jkxFindPage();
+  const query = new URL(window.location.href).searchParams;
+  return "jiukexing_" + JSON.stringify([
+    page?.examId ?? query.get("examId"),
+    page?.subjectId ?? query.get("subjectId"),
+    page?.questionvalue ?? query.get("questionBlockId"),
+    page?.isdp ?? query.get("isdp")
+  ].map((value) => value == null ? "" : String(value)));
+}
+
+// 题块级标识：同一场考试同一题块共用一份评分标准，不随答卷切换变化。
+function jkxTaskKey() {
+  const page = jkxFindPage();
+  const query = new URL(window.location.href).searchParams;
+  return [
+    page?.examId ?? query.get("examId"),
+    page?.subjectId ?? query.get("subjectId"),
+    page?.questionvalue ?? query.get("questionBlockId"),
+    page?.isdp ?? query.get("isdp")
+  ].map((value) => value == null ? "" : String(value)).join("|");
+}
+
+function jkxPaperIdentity() {
+  const page = jkxFindPage();
+  const paper = page?.markingNow;
+  if (!page || !paper || paper.id == null || String(paper.id).trim() === "") return "";
+  return JSON.stringify([
+    jkxTaskIdentifier(),
+    String(paper.id),
+    String(paper.scanPaperId ?? ""),
+    String(paper.markingRecordId ?? "")
+  ]);
+}
+
+// 缓存身份：不带阅卷记录 ID，双评换账号时同一份答卷与同一题目仍是同一个缓存键。
+function jkxCacheIdentity() {
+  const page = jkxFindPage();
+  const paper = page?.markingNow;
+  if (!page || !paper || paper.id == null || String(paper.id).trim() === "") return "";
+  return JSON.stringify(["jiukexing", jkxTaskIdentifier(), String(paper.id), String(paper.scanPaperId ?? "")]);
+}
+
+function jkxUrl(raw) {
+  try {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const url = new URL(raw, window.location.href);
+    if (!/^https?:$/.test(url.protocol)) return null;
+    url.hash = "";
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function jkxState() {
+  const page = jkxFindPage();
+  const paper = page?.markingNow;
+  if (!page || !paper?.id || page.lockScreen || page.yi || jkxIsRegradeMode()
+    || !Array.isArray(paper.markingUrlList) || !paper.markingUrlList.length
+    || String(paper.questionBlockId) !== String(page.questionvalue)
+    || !Array.isArray(page.imgsList) || page.imgsList.length !== 1 || page.imgsList[0].showLoading !== false) {
+    return null;
+  }
+  const urls = paper.markingUrlList.map((item) => jkxUrl(item?.markingUrlObj));
+  const rendered = page.imgsList[0].imgUrl;
+  const images = Array.from(document.querySelectorAll(JIUKEXING_SELECTORS.ANSWER_IMAGE));
+  if (urls.some((url) => !url) || !Array.isArray(rendered) || rendered.length !== urls.length
+    || rendered.some((item, i) => jkxUrl(item?.markingUrlObj) !== urls[i])
+    || images.length !== urls.length
+    || images.some((img, i) => jkxUrl(img.getAttribute("src")) !== urls[i]
+      || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0))) {
+    return null;
+  }
+  return {
+    page,
+    nativePaper: paper,
+    urls,
+    images,
+    paperId: String(paper.id),
+    questionBlockId: String(paper.questionBlockId),
+    identity: jkxPaperIdentity(),
+    task: jkxTaskIdentifier()
+  };
+}
+
+function jkxIsMarkingPage() {
+  return Boolean(jkxFindPage()) && Boolean(document.querySelector(JIUKEXING_SELECTORS.MAIN_CONTAINER));
+}
+
+async function jkxWaitForMarkingDocument(timeout = 1e4) {
+  const deadline = Date.now() + timeout;
+  do {
+    if (jkxIsMarkingPage()) return document;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+  } while (true);
+  return null;
+}
+
+function jkxAnswerUrls() {
+  const page = jkxFindPage();
+  const list = page?.markingNow?.markingUrlList;
+  const urls = Array.isArray(list) ? list.map((item) => jkxUrl(item?.markingUrlObj)).filter(Boolean) : [];
+  if (urls.length) return urls;
+  return Array.from(document.querySelectorAll(JIUKEXING_SELECTORS.ANSWER_IMAGE))
+    .map((img) => jkxUrl(img.getAttribute("src")))
+    .filter(Boolean);
+}
+
+// 等待整组作答图与对应 DOM 全部加载且连续两次一致；任何一张缺失都返回空，避免批错卷。
+async function jkxGatherAnswerImages(timeout = 8000) {
+  const task = jkxTaskIdentifier();
+  const started = Date.now();
+  let previous = null;
+  while (Date.now() - started < timeout) {
+    if (jkxTaskIdentifier() !== task || !jkxIsMarkingPage()) return [];
+    const state = jkxState();
+    if (state && previous?.identity === state.identity
+      && JSON.stringify(previous.urls) === JSON.stringify(state.urls)
+      && state.images.every((img, index) => img === previous.images[index])) {
+      jkxCollectedPaper = { identity: state.identity, task };
+      return state.urls;
+    }
+    previous = state;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return [];
+}
+
+function jkxScoreRule(page, unit) {
+  const parent = page?.questionObj;
+  const rule = Array.isArray(parent?.childList) && parent.childList.length
+    ? page.getChildScoreStepConfig?.(unit)
+    : parent;
+  return {
+    mode: Number(rule?.enableScoreStep) || 0,
+    interval: Number(rule?.intervalScore) || 0,
+    values: String(rule?.fixedScore ?? "").split(",").map((value) => value.trim()).filter(Boolean).map(Number)
+  };
+}
+
+function jkxGetScoreInputs(doc) {
+  const page = jkxFindPage();
+  if (!page?.markingNow?.id || jkxIsRegradeMode()) return [];
+  const root = doc || document;
+  const elements = Array.from(root.querySelectorAll(JIUKEXING_SELECTORS.SCORE_INPUT));
+  if (!Array.isArray(page.getGradeList) || !page.getGradeList.length
+    || elements.length !== page.getGradeList.length) {
+    return [];
+  }
+  return page.getGradeList.map((unit, index) => ({
+    element: elements[index],
+    label: String(unit.customQuestionNumber ?? ""),
+    index,
+    maxScore: Number(unit.score),
+    questionId: String(unit.customQuestionNumber ?? ""),
+    nativeUnit: unit,
+    scoreRule: jkxScoreRule(page, unit)
+  }));
+}
+
+function jkxReadQuestion(doc) {
+  const page = jkxFindPage();
+  if (!page || jkxIsRegradeMode()) return null;
+  const inputs = jkxGetScoreInputs(doc);
+  if (!inputs.length || inputs.some((unit) =>
+    !String(unit.nativeUnit.customQuestionNumber ?? "").trim()
+    || !Number.isFinite(unit.maxScore) || unit.maxScore <= 0)) {
+    return null;
+  }
+  const questionId = inputs.map((unit) => unit.label).join(",");
+  const scanRecordId = jkxCacheIdentity() || jkxPaperIdentity() || "";
+  return {
+    questionId,
+    topicNumStr: questionId,
+    scanRecordId,
+    questionText: "",
+    maxScore: inputs.reduce((sum, unit) => sum + unit.maxScore, 0),
+    subQuestions: inputs.length > 1 ? inputs.map((unit) => ({ label: unit.label, maxScore: unit.maxScore })) : [],
+    images: jkxAnswerUrls()
+  };
+}
+
+function jkxCurrentIdentity() {
+  const page = jkxFindPage();
+  const scan = jkxCacheIdentity() || jkxPaperIdentity();
+  if (!page || !scan) return null;
+  const inputs = jkxGetScoreInputs(document);
+  const topic = inputs.length ? inputs.map((unit) => unit.label).filter(Boolean).join(",") : "";
+  return {
+    scanRecordId: scan,
+    topicNumStr: topic,
+    userCode: "",
+    markingPaperId: jkxTaskKey()
+  };
+}
+
+function jkxCheckMaxScore(configuredScore, doc) {
+  const maxScore = jkxGetScoreInputs(doc).reduce((sum, unit) => {
+    return Number.isFinite(unit.maxScore) && unit.maxScore > 0 ? sum + unit.maxScore : sum;
+  }, 0);
+  return {
+    maxScore,
+    mismatch: maxScore > 0 && Math.abs(maxScore - Number(configuredScore || 0)) > 1e-6
+  };
+}
+
+// 批改/填分前确认平台状态：未暂停、处于键盘打分、已关闭自动提交且没有正在提交。
+function jkxPrepareGrading() {
+  jkxLastFillError = "";
+  const page = jkxFindPage();
+  const identity = jkxPaperIdentity();
+  const fail = (message) => {
+    jkxLastFillError = message;
+    return { ok: false, error: message };
+  };
+  if (page?.lockScreen) return fail("九科星已暂停阅卷，请点击平台“继续阅卷”后继续批改");
+  if (!page || !identity || jkxIsRegradeMode() || jkxSubmitting) {
+    return fail("九科星当前答卷不可批改，请返回正常阅卷页面后继续");
+  }
+  if (page.radio !== 2) return fail("请将九科星切换为“键盘打分”后继续");
+  if (page.isSubmit || page.isSubmitting) return fail("九科星正在提交分数，请等待提交完成");
+  if (page.checked === true) {
+    const controls = Array.from(document.querySelectorAll(JIUKEXING_SELECTORS.AUTO_SUBMIT))
+      .filter((input) => input.closest("label")?.textContent.trim() === "自动提交");
+    const control = controls.length === 1 ? controls[0] : null;
+    if (!control || control.disabled || !control.checked) {
+      return fail("未能关闭九科星的“自动提交”，请取消勾选后继续");
+    }
+    // 先清掉原生键盘计时，再通过复选框更新 Vue 状态和界面。
+    if (typeof page.openFlag === "function") page.openFlag();
+    control.click();
+    if (control.checked || page.checked !== false) {
+      return fail("未能关闭九科星的“自动提交”，请取消勾选后继续");
+    }
+  }
+  if (jkxFindPage() !== page || jkxPaperIdentity() !== identity || page.checked !== false
+    || page.lockScreen || page.isSubmit || page.isSubmitting) {
+    return fail("九科星阅卷状态已变化，请核对当前答卷后继续");
+  }
+  if (typeof page.openFlag === "function") page.openFlag();
+  return { ok: true, error: "" };
+}
+
+function jkxMatches(pending) {
+  const state = jkxState();
+  const inputs = jkxGetScoreInputs(document);
+  return Boolean(pending) && Boolean(state)
+    && state.page === pending.page
+    && state.identity === pending.identity
+    && state.task === pending.task
+    && JSON.stringify(state.urls) === JSON.stringify(pending.urls)
+    && state.page.radio === 2 && state.page.checked === false
+    && !state.page.isSubmit && !state.page.isSubmitting
+    && inputs.length === pending.inputs.length && inputs.every((unit, index) =>
+      unit.element === pending.inputs[index].element
+      && unit.questionId === pending.inputs[index].questionId
+      && unit.nativeUnit === pending.inputs[index].nativeUnit
+      && JSON.stringify(unit.scoreRule) === JSON.stringify(pending.inputs[index].scoreRule)
+      && unit.maxScore === pending.inputs[index].maxScore
+      && !unit.element.disabled && !unit.element.readOnly);
+}
+
+function jkxMatchesPending(pending) {
+  return jkxMatches(pending) && jkxGetScoreInputs(document).every((unit, index) =>
+    String(unit.element.value).trim() !== ""
+    && Number(unit.element.value) === pending.scores[index]
+    && String(unit.nativeUnit.grade).trim() !== ""
+    && Number(unit.nativeUnit.grade) === pending.scores[index]);
+}
+
+function jkxRoundScores(scores, inputs) {
+  const next = scores.map((value, index) => {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return value;
+    let rounded = Math.round(numeric * 2) / 2;
+    const max = Number(inputs[index]?.maxScore);
+    if (Number.isFinite(max) && max > 0) rounded = Math.min(Math.max(rounded, 0), max);
+    else rounded = Math.max(rounded, 0);
+    return rounded;
+  });
+  return {
+    scores: next,
+    changed: next.some((value, index) => Math.abs(Number(value) - Number(scores[index])) > 1e-8)
+  };
+}
+
+function jkxFillScores(scores, doc) {
+  jkxPendingScores = null;
+  jkxLastFillError = "";
+  if (jkxSubmitting) return { ok: false, error: "九科星正在提交分数，请等待提交完成" };
+  if (jkxFindPage()?.lockScreen) {
+    jkxLastFillError = "九科星已暂停阅卷，请点击平台“继续阅卷”后继续批改";
+    return { ok: false, error: jkxLastFillError };
+  }
+  const state = jkxState();
+  const inputs = jkxGetScoreInputs(doc);
+  if (!state) return { ok: false, error: "当前答卷尚未就绪，请等待作答图完整加载后再提交" };
+  if (jkxCollectedPaper && (jkxCollectedPaper.identity !== state.identity || jkxCollectedPaper.task !== state.task)) {
+    return { ok: false, error: "当前答卷已变化，请重新批改后再提交" };
+  }
+  if (!Array.isArray(scores) || !inputs.length || scores.length !== inputs.length) {
+    return { ok: false, error: "九科星打分框数量与当前分数不一致，请核对小题数" };
+  }
+  for (let index = 0; index < inputs.length; index += 1) {
+    const unit = inputs[index];
+    const score = scores[index];
+    if (typeof score !== "number" || !Number.isFinite(score)) {
+      return { ok: false, error: `第 ${index + 1} 个分数不是有效数字` };
+    }
+    if (score < 0 || !(unit.maxScore > 0) || score > unit.maxScore) {
+      return { ok: false, error: `第 ${index + 1} 个分数超出满分范围（0-${unit.maxScore}）` };
+    }
+    if (Math.abs(score * 2 - Math.round(score * 2)) > 1e-8) {
+      return { ok: false, error: `九科星只支持整数或半分，第 ${index + 1} 个分数请调整为整数或半分` };
+    }
+    if (unit.scoreRule.mode === 1 && unit.scoreRule.interval > 0
+      && score % unit.scoreRule.interval !== 0 && score !== unit.maxScore) {
+      return { ok: false, error: `第 ${index + 1} 个分数必须是 ${unit.scoreRule.interval} 的倍数` };
+    }
+    if (unit.scoreRule.mode === 2 && unit.scoreRule.values.length
+      && !unit.scoreRule.values.includes(score)) {
+      return { ok: false, error: `第 ${index + 1} 个分数不在平台允许的固定分值中` };
+    }
+  }
+  const prepared = jkxPrepareGrading();
+  if (!prepared.ok) return prepared;
+  const pending = {
+    ...state,
+    inputs,
+    scores: scores.slice(),
+    nativePaper: state.page.markingNow
+  };
+  if (!jkxMatches(pending)) {
+    return { ok: false, error: "九科星阅卷状态已变化，请核对当前答卷后继续" };
+  }
+  // 原生 openFlag 清除键盘自动提交计时器，避免切换设置前遗留的计时器提交本次分数。
+  if (typeof state.page.openFlag === "function") state.page.openFlag();
+  for (let index = 0; index < inputs.length; index += 1) {
+    if (!jkxMatches(pending)) {
+      return { ok: false, error: "九科星阅卷状态已变化，请核对当前答卷后继续" };
+    }
+    const element = inputs[index].element;
+    const view = element.ownerDocument?.defaultView || window;
+    const proto = (view.HTMLInputElement || window.HTMLInputElement || HTMLInputElement).prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (!setter) return { ok: false, error: "打分框不可写" };
+    const EventCtor = view.Event || window.Event || Event;
+    setter.call(element, String(scores[index]));
+    // 原生 v-model 只需 input；keyup/Enter、快捷满零按钮会触发平台提交。
+    element.dispatchEvent(new EventCtor("input", { bubbles: true }));
+    if (!jkxMatches(pending)) {
+      return { ok: false, error: "九科星阅卷状态已变化，请核对当前答卷后继续" };
+    }
+  }
+  if (!jkxMatchesPending(pending)) {
+    return { ok: false, error: "分数未写入九科星打分框，请核对平台状态后重试" };
+  }
+  jkxPendingScores = pending;
+  return { ok: true, error: "" };
+}
+
+async function jkxSubmitGrade() {
+  if (jkxSubmitting) return { ok: false, confirmed: false, inferred: false, reason: "九科星正在提交分数，请稍候" };
+  jkxRecoverableRejection = null;
+  jkxLastSubmitError = "";
+  const pending = jkxPendingScores;
+  jkxPendingScores = null;
+  if (!pending || !jkxMatchesPending(pending)) {
+    return { ok: false, confirmed: false, inferred: false, reason: "待提交分数已失效，请重新批改后提交" };
+  }
+  jkxSubmitting = true;
+  let timer = 0;
+  let endpoint = null;
+  let original = null;
+  let capture = null;
+  try {
+    const btn = document.querySelector(JIUKEXING_SELECTORS.SUBMIT_BUTTON);
+    endpoint = pending.page.$api?.task;
+    original = endpoint?.submitScore;
+    if (!btn || btn.disabled || typeof original !== "function") {
+      return { ok: false, confirmed: false, inferred: false, reason: "分数已填入，但未找到九科星提交按钮，请手动提交" };
+    }
+    let receipt = null;
+    let calls = 0;
+    capture = function (payload, ...rest) {
+      calls += 1;
+      const children = payload?.childList;
+      if (calls !== 1 || String(payload?.paperId) !== pending.paperId
+        || String(payload?.questionBlockId) !== pending.questionBlockId
+        || Number(payload?.studentScore) !== pending.scores.reduce((sum, value) => sum + value, 0)
+        || (pending.inputs.length > 1 && (!Array.isArray(children) || children.length !== pending.scores.length
+          || children.some((child, index) => Number(child.studentScore) !== pending.scores[index]
+            || String(child.customQuestionNumber) !== pending.inputs[index].questionId)))) {
+        throw new Error("平台提交的分数与本次评分不一致，请核对后重试");
+      }
+      const request = original.call(this, payload, ...rest);
+      receipt = Promise.resolve(request).then((result) => result, () => null);
+      return request;
+    };
+    endpoint.submitScore = capture;
+    if (endpoint.submitScore !== capture) {
+      return { ok: false, confirmed: false, inferred: false, reason: "未能接管九科星提交请求，请刷新页面后重试" };
+    }
+    jkxSubmittedPaper = { identity: pending.identity, task: pending.task };
+    try {
+      btn.click();
+    } finally {
+      if (endpoint.submitScore === capture) endpoint.submitScore = original;
+    }
+    // 本地校验拒绝或最短阅卷时长未满足时，原生函数不会发送保存请求。
+    if (!calls) {
+      jkxSubmittedPaper = null;
+      return { ok: false, confirmed: false, inferred: false, reason: "九科星未发起保存，请核对分数与作答后重试" };
+    }
+    if (!receipt || calls !== 1) {
+      return { ok: false, confirmed: false, inferred: false, reason: "九科星提交状态异常，请核对阅卷记录后继续" };
+    }
+    const result = await Promise.race([
+      receipt,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), 30000); })
+    ]);
+    const accepted = result?.code === 0;
+    if (!accepted) {
+      jkxLastSubmitError = "平台尚未确认保存，请核对阅卷记录后继续";
+      if (result?.code === 13303 && result.msg === "提交分数失败，请刷新页面后重试！") {
+        jkxRecoverableRejection = pending;
+        jkxLastSubmitError = "九科星提交失败，请刷新页面并核对阅卷记录后继续";
+      }
+      return {
+        ok: false,
+        confirmed: false,
+        inferred: false,
+        reason: jkxLastSubmitError,
+        recoverable: Boolean(jkxRecoverableRejection)
+      };
+    }
+    if (jkxTaskIdentifier() !== pending.task) {
+      jkxLastSubmitError = "九科星阅卷任务已切换，请核对阅卷记录后继续";
+      return { ok: false, confirmed: false, inferred: false, reason: jkxLastSubmitError };
+    }
+    // 平台的闲置计时只监听物理输入；成功保存同样属于真实阅卷活动。
+    if (jkxFindPage() === pending.page && typeof pending.page.afterOperate === "function") {
+      try {
+        pending.page.afterOperate();
+      } catch (error) {
+        console.warn("[九科星] 保存成功后的活动登记失败:", error);
+      }
+    }
+    jkxRefreshRecoveryCount = 0;
+    return { ok: true, confirmed: true, inferred: false, reason: "" };
+  } catch (error) {
+    jkxLastSubmitError = error instanceof Error ? error.message : "九科星提交失败";
+    return { ok: false, confirmed: false, inferred: false, reason: jkxLastSubmitError };
+  } finally {
+    clearTimeout(timer);
+    if (endpoint && endpoint.submitScore === capture) endpoint.submitScore = original;
+    jkxSubmitting = false;
+  }
+}
+
+// 平台明确提示「提交分数失败，请刷新页面后重试！」时，点原生确认框让页面换到下一份卷；
+// 旧分数不再复用，恢复后要求重新批改，最多自动恢复两次。
+async function jkxRecoverSubmission(maxRetries = 2) {
+  const rejected = jkxRecoverableRejection;
+  jkxRecoverableRejection = null;
+  if (!rejected || jkxSubmitting) return false;
+  if ((jkxRefreshRecoveryCount || 0) >= maxRetries) {
+    jkxLastSubmitError = "九科星连续提交失败，请刷新页面并核对阅卷记录后继续";
+    return false;
+  }
+  const current = () => jkxFindPage() === rejected.page && jkxTaskIdentifier() === rejected.task;
+  if (!current()) return false;
+  jkxRefreshRecoveryCount = (jkxRefreshRecoveryCount || 0) + 1;
+  const started = Date.now();
+  let clicked = false;
+  while (Date.now() - started < 8000) {
+    if (!current()) return false;
+    if (rejected.page.markingNow !== rejected.nativePaper) {
+      const urls = await jkxGatherAnswerImages();
+      if (!current() || !urls.length) return false;
+      jkxPendingScores = null;
+      jkxLastSubmitError = "";
+      return true;
+    }
+    if (!clicked) {
+      const dialogs = Array.from(document.querySelectorAll(".el-message-box__wrapper")).filter((dialog) =>
+        dialog.getClientRects().length > 0
+        && dialog.querySelector(".el-message-box__message p")?.textContent.trim()
+          === "提交分数失败，请刷新页面后重试！");
+      const buttons = dialogs.length === 1
+        ? dialogs[0].querySelectorAll(".el-message-box__btns button.el-button--primary")
+        : [];
+      if (buttons.length === 1 && !buttons[0].disabled) {
+        buttons[0].click();
+        clicked = true;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  jkxLastSubmitError = "九科星未能恢复阅卷，请刷新页面并核对阅卷记录后继续";
+  return false;
+}
+
+async function jkxWaitForNextPaper(oldIdentity, oldScan, timeout = 30000) {
+  const oldId = oldIdentity || oldScan;
+  if (!oldId) return false;
+  const task = jkxTaskIdentifier();
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    if (jkxTaskIdentifier() !== task) return false;
+    const state = jkxState();
+    if (state && state.identity !== oldId) return true;
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+  }
+  return false;
+}
+
+function jkxReadProgress() {
+  return null;
+}
+
+function jkxQuickKey() {
+  const inputs = jkxGetScoreInputs(document);
+  const labels = inputs.map((unit) => `${unit.label}:${unit.maxScore}`).join(",");
+  return `${jkxTaskIdentifier()}|${jkxPaperIdentity() || ""}|${labels}|${jkxFindPage() ? 1 : 0}`;
+}
   // src/infra/storage.ts
   var STORAGE_KEYS = {
     config: "zygr.config.v1",
@@ -1247,11 +1833,22 @@ async function resolveMarkedRecordId(doc, identity, expectedScore) {
     // 观察器拿到试卷 ID 后，即使 question.identity 还没补上，也用真实 ID 当槽位，
     // 否则同一份卷会先存进 "paper|43,1"、再存进 "<真实ID>|43,1"，切题时读不到自己刚存的标准。
     try {
-      if (typeof hookCurrentField !== "function") return "";
-      return String(hookCurrentField("markingPaperId") || "").trim();
+      if (typeof hookCurrentField === "function") {
+        const id = String(hookCurrentField("markingPaperId") || "").trim();
+        if (id) return id;
+      }
     } catch {
-      return "";
+      /* 观察器不可用时看过平台兜底 */
     }
+    // 九科星没有智学网式观察器：用「考试 + 科目 + 题块」当槽位，切卷不换题块、标准保持同一份。
+    try {
+      if (typeof isJiukexingPlatform === "function" && isJiukexingPlatform() && typeof jkxTaskKey === "function") {
+        return String(jkxTaskKey() || "").trim();
+      }
+    } catch {
+      /* 平台识别失败按通用槽位处理 */
+    }
+    return "";
   }
   function rubricSlotKey(question) {
     const identity = question?.identity || {};
@@ -6737,11 +7334,13 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     async function runGrade2() {
       if (busy) return false;
       if (!currentQuestion || !markingDoc) {
-        panel.showError("\u5C1A\u672A\u8BFB\u53D6\u5230\u9898\u76EE\uFF0C\u8BF7\u6253\u5F00\u667A\u5B66\u7F51\u9605\u5377\u9875");
+        panel.showError("尚未读取到题目，请打开阅卷页");
         return false;
       }
       // 满分以页面（接口优先）为准：不一致就自动写回配置，不再阻断批改。
-      const scoreCheck = checkMaxScore(config.context.maxScore, markingDoc);
+      const scoreCheck = isJiukexingPlatform()
+        ? jkxCheckMaxScore(config.context.maxScore, markingDoc)
+        : checkMaxScore(config.context.maxScore, markingDoc);
       if (scoreCheck.maxScore > 0 && scoreCheck.mismatch) {
         config.context.maxScore = scoreCheck.maxScore;
         saveConfig(config);
@@ -6758,14 +7357,14 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       try {
         await ensureVisionSupport();
         panel.setStage("\u7B49\u5F85\u4F5C\u7B54\u56FE\u7247\u7A33\u5B9A");
-        let images = await gatherAnswerImages();
-        if (images.length === 0) {
+        let images = isJiukexingPlatform() ? await jkxGatherAnswerImages() : await gatherAnswerImages();
+        if (images.length === 0 && !isJiukexingPlatform()) {
           // DOM 一直不稳或链接已过期时，用接口观察到的新鲜地址兜底。
           images = freshAnswerImages();
         }
         if (images.length === 0) throw new Error("\u4F5C\u7B54\u56FE\u7247\u5C1A\u672A\u7A33\u5B9A\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
         // 身份只取台账号与题号：跨账号一致，且不含会过期的签名。
-        const observedIdentity = currentHookIdentity();
+        const observedIdentity = isJiukexingPlatform() ? jkxCurrentIdentity() : currentHookIdentity();
         // 学号与试卷 ID 是「历史记录定位」的钥匙：记录列表只认学号，接口只认试卷 ID。
         const identity = observedIdentity && observedIdentity.scanRecordId
           ? {
@@ -6812,7 +7411,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           appendHistory(historyEntry, config.historyLimit);
           historyPanel.refresh(loadHistory());
         }
-        if (!identity) {
+        if (!identity && !isJiukexingPlatform()) {
           const gradedKeys = (currentQuestion.images || []).map(stableImageKey).join("|");
           void backfillIdentity(lastHistoryId, gradedKeys);
         }
@@ -6918,41 +7517,80 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         // 提交要等回执、最多几秒，这期间页面可能已经换卷，applyQuestion 会把 lastResult 清空。
         // 先用局部变量抓住这份结果，后面写历史、回缓存都只认它。
         const submittedResult = lastResult;
-        const inputs = getScoreInputs(markingDoc);
+        const inputs = isJiukexingPlatform() ? jkxGetScoreInputs(markingDoc) : getScoreInputs(markingDoc);
         // 打分框比小题分多时，硬填只会把第一个框写上、后面留空，必须拦住说清楚。
         if (inputs.length > 1 && submittedResult.subScores.length !== inputs.length) {
           panel.showError(`小题分未回全（${submittedResult.subScores.length}/${inputs.length}），请先补齐再提交`);
           return { ok: false, oldIdentity: null };
         }
-        const scores = inputs.length > 1 ? submittedResult.subScores.map((item) => item.score) : [Math.round(submittedResult.score * 10) / 10];
+        let scores = inputs.length > 1 ? submittedResult.subScores.map((item) => item.score) : [Math.round(submittedResult.score * 10) / 10];
+        if (isJiukexingPlatform()) {
+          // 九科星只接受整数或半分：按最近半分取整并回显，保证面板看到的分数与写入一致。
+          const rounded = jkxRoundScores(scores, inputs);
+          if (rounded.changed) {
+            scores = rounded.scores;
+            if (inputs.length > 1) {
+              submittedResult.subScores = submittedResult.subScores.map((item, index) => ({ ...item, score: scores[index] }));
+              submittedResult.score = Math.round(scores.reduce((sum, value) => sum + value, 0) * 10) / 10;
+            } else {
+              submittedResult.score = scores[0];
+            }
+            lastResult = submittedResult;
+            panel.setResult(lastResult);
+            panel.toast(`九科星只支持整数或半分，已取整为 ${scores.join("、")}`);
+          }
+        }
         const label = scores.length > 1 ? `\u5404\u5C0F\u9898\u5206\u6570 ${scores.join("\u3001")}` : `${scores[0]} \u5206`;
         if (!options.silent && !options.skipConfirm && !window.confirm(`\u786E\u8BA4\u5199\u5165${label}\u5E76\u63D0\u4EA4\uFF1F`)) {
           return { ok: false, oldIdentity: null };
         }
-        const oldIdentity = getPaperIdentity();
+        const oldIdentity = isJiukexingPlatform() ? jkxPaperIdentity() : getPaperIdentity();
         // 换卷判据需要提交前的 scanRecordId；接口没给就留空、退回图片判定。
-        const oldScan = currentScanRecordId();
+        const oldScan = isJiukexingPlatform() ? "" : currentScanRecordId();
         // 填分必须回读一致才算写入成功，否则宁可不提交。
-        const filled = fillScores(scores, markingDoc);
+        const filled = isJiukexingPlatform() ? jkxFillScores(scores, markingDoc) : fillScores(scores, markingDoc);
         if (!filled.ok) {
           panel.showError(`\u5206\u6570\u672A\u5199\u5165\uFF0C\u5DF2\u4E2D\u6B62\u63D0\u4EA4\uFF1A${filled.error}`);
           return { ok: false, oldIdentity };
         }
-        // iframe 可能刚被路由替换，提交前再确认一次观察器存活。
-        ensureZhixueHook(markingDoc);
-        resetCommitSignal();
-        if (!submitGrade(markingDoc)) {
-          panel.showError("\u5206\u6570\u5DF2\u586B\u5165\uFF0C\u4F46\u672A\u627E\u5230\u63D0\u4EA4\u6309\u94AE\uFF0C\u8BF7\u624B\u52A8\u63D0\u4EA4");
-          return { ok: false, oldIdentity };
+        let verdict;
+        if (isJiukexingPlatform()) {
+          verdict = await jkxSubmitGrade(markingDoc);
+          if (!verdict.ok && verdict.recoverable) {
+            const recovered = await jkxRecoverSubmission();
+            if (recovered) {
+              // 平台已换到下一份卷：旧结果必须作废，避免老师把旧分数填到新答卷上。
+              lastResult = null;
+              panel.clearResult();
+              panel.setSubtitle("九科星提交失败，已取下一份答卷，请重新批改");
+            }
+            verdict = {
+              ok: false,
+              confirmed: false,
+              inferred: false,
+              reason: recovered
+                ? "九科星提交失败，已自动取下一份答卷，请核对阅卷记录后重新批改"
+                : (jkxLastSubmitError || verdict.reason)
+            };
+          }
+          lastSubmitAt = Date.now();
+        } else {
+          // iframe 可能刚被路由替换，提交前再确认一次观察器存活。
+          ensureZhixueHook(markingDoc);
+          resetCommitSignal();
+          if (!submitGrade(markingDoc)) {
+            panel.showError("\u5206\u6570\u5DF2\u586B\u5165\uFF0C\u4F46\u672A\u627E\u5230\u63D0\u4EA4\u6309\u94AE\uFF0C\u8BF7\u624B\u52A8\u63D0\u4EA4");
+            return { ok: false, oldIdentity };
+          }
+          lastSubmitAt = Date.now();
+          // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
+          const observed = hookActive();
+          const signal = observed ? await waitCommitSignal(2500) : null;
+          // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
+          // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
+          const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
+          verdict = judgeSubmit(observed, signal, changed);
         }
-        lastSubmitAt = Date.now();
-        // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
-        const observed = hookActive();
-        const signal = observed ? await waitCommitSignal(2500) : null;
-        // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
-        // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
-        const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
-        const verdict = judgeSubmit(observed, signal, changed);
         if (!verdict.ok) {
           panel.showError(verdict.reason);
           return { ok: false, oldIdentity };
@@ -6974,7 +7612,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         // 题号/试卷 ID 以刚写进历史的那条为准：此刻 currentQuestion 可能已经换成下一份了。
         const submittedEntry = loadHistory().find((entry) => entry.id === submittedHistoryId);
         const submittedIdentity = submittedEntry?.question?.identity || null;
-        if (submittedHistoryId) {
+        if (submittedHistoryId && !isJiukexingPlatform()) {
           const fallbackIdentity = submittedIdentity || {
             scanRecordId: "",
             topicNumStr: submittedEntry?.question?.topicNumStr || "",
@@ -7025,7 +7663,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
                 ? "\u5DF2\u63D0\u4EA4\uFF08\u672A\u62FF\u5230\u56DE\u6267\uFF0C\u4F46\u9875\u9762\u5DF2\u6362\u5377\uFF09"
                 : "\u5DF2\u63D0\u4EA4"
           );
-          void waitForNextPaper(oldIdentity, oldScan).then((changed) => {
+          void (isJiukexingPlatform() ? jkxWaitForNextPaper(oldIdentity, oldScan) : waitForNextPaper(oldIdentity, oldScan)).then((changed) => {
             if (changed) void detect();
             else panel.setSubtitle("\u672A\u68C0\u6D4B\u5230\u6362\u5377\uFF0C\u53EF\u7EE7\u7EED\u4EBA\u5DE5\u64CD\u4F5C");
           });
@@ -7039,6 +7677,10 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     }
     // 历史记录定位：切题号 → 学号换记录 id → 调页面自己的回评方法 → 重新读题号与满分。
     async function jumpToHistory(entry, options = {}) {
+      if (isJiukexingPlatform()) {
+        panel.toast("九科星暂不支持历史定位，请人工在阅卷记录里找这份卷子");
+        return;
+      }
       if (autoMode) {
         panel.toast("\u8FDE\u7EED\u6279\u9605\u4E2D\u4E0D\u80FD\u5B9A\u4F4D\uFF0C\u8BF7\u5148\u505C\u6B62");
         return;
@@ -7181,7 +7823,9 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
         const submitted = await submitResult({ silent: true });
         if (!submitted.ok || !autoMode || autoStopRequested) break;
         panel.setSubtitle(`\u8FDE\u7EED\u6279\u9605\u4E2D \xB7 \u7B2C ${count} \u4EFD\u5DF2\u63D0\u4EA4\uFF0C\u7B49\u5F85\u6362\u5377\uFF08\u53EF\u5207\u6362\u5230\u5176\u4ED6\u6807\u7B7E\u9875\uFF09`);
-        const changed = await waitForNextPaper(submitted.oldIdentity, submitted.oldScan);
+        const changed = isJiukexingPlatform()
+          ? await jkxWaitForNextPaper(submitted.oldIdentity, submitted.oldScan)
+          : await waitForNextPaper(submitted.oldIdentity, submitted.oldScan);
         if (!changed || !autoMode || autoStopRequested) {
           if (autoMode) panel.showError("\u7B49\u5F85\u6362\u5377\u8D85\u65F6\uFF0C\u8FDE\u7EED\u6279\u9605\u5DF2\u505C\u6B62\u3002\u82E5\u521A\u624D\u5207\u6362\u4E86\u754C\u9762\uFF0C\u8BF7\u786E\u8BA4\u9605\u5377\u9875\u4ECD\u6253\u5F00\u4E14\u5DF2\u663E\u793A\u65B0\u4F5C\u7B54\u56FE\u540E\u91CD\u65B0\u5F00\u59CB");
           break;
@@ -7199,11 +7843,14 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       detecting = true;
       window.clearTimeout(detectTimer);
       try {
-        if (!isZhixueHost()) {
+        if (!isZhixueHost() && !isJiukexingPlatform()) {
           panel.setSubtitle("\u5F53\u524D\u975E\u9605\u5377\u9875\u9762");
           return;
         }
-        const doc = await waitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs);
+        const jkx = isJiukexingPlatform();
+        const doc = jkx
+          ? await jkxWaitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs)
+          : await waitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs);
         if (!doc) {
           panel.setSubtitle("\u672A\u68C0\u6D4B\u5230\u9605\u5377\u63A7\u4EF6");
           // 智学网是「容器 + iframe」的 SPA：启动时 iframe 还停在试卷列表，
@@ -7215,11 +7862,18 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
           return;
         }
         markingDoc = doc;
-        // 每次拿到阅卷文档都校验一次：平台路由切换会换掉 iframe，旧 hook 随之失效。
-        ensureZhixueHook(doc);
-        applyQuestion(readQuestion(doc));
-        updateProgress();
-        watchDocument(doc);
+        if (jkx) {
+          if (jkxIsRegradeMode()) panel.setSubtitle("九科星回评页面暂不支持自动批改");
+          applyQuestion(jkxReadQuestion(doc));
+          updateProgress();
+          watchDocument(doc);
+        } else {
+          // 每次拿到阅卷文档都校验一次：平台路由切换会换掉 iframe，旧 hook 随之失效。
+          ensureZhixueHook(doc);
+          applyQuestion(readQuestion(doc));
+          updateProgress();
+          watchDocument(doc);
+        }
       } finally {
         detecting = false;
       }
@@ -7277,7 +7931,7 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
     }
     // 进度条：页面文本「初评已阅量/任务量」优先，接口计数兜底。
     function updateProgress() {
-      const progress = readProgress(markingDoc);
+      const progress = isJiukexingPlatform() ? jkxReadProgress(markingDoc) : readProgress(markingDoc);
       panel.setProgress(progress ? `\u5DF2\u6279 ${progress.marked} / \u4EFB\u52A1 ${progress.todo}` : "");
     }
     // 只盯题号/作答图/进度这几个容器：监听整个 body 会让「阅卷记录」这种大列表
@@ -7286,6 +7940,44 @@ button:focus-visible { outline: 2px solid var(--z-accent); outline-offset: 2px; 
       observer?.disconnect();
       window.clearTimeout(observerTimer);
       window.clearInterval(watchTimer);
+      if (isJiukexingPlatform()) {
+        const refreshJkx = () => {
+          applyQuestion(jkxReadQuestion(doc));
+          updateProgress();
+        };
+        const root = document.querySelector("#app") || document.documentElement;
+        const scheduleJkx = () => {
+          // 页面有倒计时等高频节点更新时，不能每次变动都把刷新往后拖。
+          if (observerTimer) return;
+          observerTimer = window.setTimeout(() => {
+            observerTimer = 0;
+            refreshJkx();
+          }, 600);
+        };
+        observer = new MutationObserver(scheduleJkx);
+        if (root) observer.observe(root, { childList: true, subtree: true, characterData: true });
+        let lastJkxKey = jkxQuickKey();
+        watchTimer = window.setInterval(() => {
+          if (!jkxFindPage()) {
+            if (!redetecting) {
+              redetecting = true;
+              void detect(0).finally(() => {
+                redetecting = false;
+              });
+            }
+            return;
+          }
+          const key = jkxQuickKey();
+          if (key === lastJkxKey) return;
+          lastJkxKey = key;
+          window.clearTimeout(observerTimer);
+          observerTimer = window.setTimeout(() => {
+            observerTimer = 0;
+            refreshJkx();
+          }, 0);
+        }, 2000);
+        return;
+      }
       // doc 可能是 iframe 文档，也可能是 wujie 的 shadow root（没有 body）。
       const scope = doc.body || doc;
       if (!scope) return;

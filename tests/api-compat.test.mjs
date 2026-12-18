@@ -2367,3 +2367,255 @@ test('响应里的真实 usage 会回填限流配额，不再只按估算记账'
   assert.equal(limiter.tokens.length, 1);
   assert.equal(limiter.tokens[0].value, 5100);
 });
+
+// 九科星适配器装载：模拟 Vue 页面组件、评分项、提交接口与自动提交复选框。
+function loadJiukexing(options = {}) {
+  const state = { requests: [], events: [], activities: 0, cancelledAuto: 0, clicks: 0, code: 0, advanceOnSuccess: options.advanceOnSuccess !== false };
+  class FakeInput {
+    constructor(index) { this.index = index; this._value = ''; this.disabled = false; this.readOnly = false; }
+    get value() { return this._value; }
+    set value(value) { this._value = String(value); }
+    dispatchEvent(event) {
+      state.events.push(event.type);
+      if (event.type === 'input') page.getGradeList[this.index].grade = this.value;
+    }
+  }
+  const inputs = Array.from({ length: options.units || 1 }, (_, i) => new FakeInput(i));
+  const advance = (id, sameUrl = false) => {
+    page.markingNow = {
+      id,
+      scanPaperId: 'scan-' + id,
+      markingRecordId: 'record-' + id,
+      questionBlockId: 'block',
+      markingUrlList: Array.from({ length: options.images || 1 }, (_, i) => ({
+        markingUrlObj: `https://obs.test/${sameUrl ? 'A' : id}-${i}.jpg?part=${i}`
+      }))
+    };
+    page.imgsList = [{ showLoading: false, imgUrl: page.markingNow.markingUrlList.map((item) => ({ ...item })) }];
+    page.getGradeList = inputs.map((_, i) => ({ customQuestionNumber: String(13 + i), score: options.score ?? 10, grade: '' }));
+    state.images = page.markingNow.markingUrlList.map((item) => ({
+      complete: true,
+      naturalWidth: 1000,
+      naturalHeight: 800,
+      src: item.markingUrlObj,
+      getAttribute(key) { return key === 'src' ? this.src : null; }
+    }));
+    inputs.forEach((input) => { input.value = ''; });
+  };
+  const endpoint = {
+    submitScore(payload) {
+      state.requests.push(payload);
+      if (state.code === 'reject') return Promise.reject(new Error('network'));
+      return Promise.resolve({
+        code: state.code === 'refresh' ? 13303 : state.code,
+        msg: state.code === 'refresh' ? '提交分数失败，请刷新页面后重试！' : ''
+      });
+    }
+  };
+  state.original = endpoint.submitScore;
+  const page = {
+    $children: [],
+    examId: 'exam',
+    subjectId: 'subject',
+    questionvalue: 'block',
+    isdp: 1,
+    radio: 2,
+    checked: true,
+    oldornew: 'new',
+    lockScreen: false,
+    yi: false,
+    isSubmit: false,
+    isSubmitting: false,
+    getGradeList: [],
+    imgsList: [],
+    markingNow: {},
+    questionObj: { enableScoreStep: 0 },
+    submit() {},
+    changePaper() {},
+    openFlag() { state.cancelledAuto += 1; },
+    afterOperate() { state.activities += 1; },
+    $api: { task: endpoint }
+  };
+  advance('A');
+  const button = {
+    disabled: false,
+    click() {
+      state.clicks += 1;
+      const payload = {
+        paperId: page.markingNow.id,
+        questionBlockId: page.questionvalue,
+        studentScore: page.getGradeList.reduce((sum, unit) => sum + Number(unit.grade), 0),
+        childList: page.getGradeList.length > 1
+          ? page.getGradeList.map((unit) => ({ ...unit, studentScore: Number(unit.grade) }))
+          : []
+      };
+      endpoint.submitScore(payload).then((result) => {
+        if (result.code === 0 && state.advanceOnSuccess) advance(state.nextId || 'B');
+      }, () => {});
+    }
+  };
+  const checkbox = {
+    checked: true,
+    disabled: false,
+    closest() { return { textContent: '自动提交' }; },
+    click() { this.checked = false; page.checked = false; }
+  };
+  const document = {
+    querySelector(selector) {
+      if (selector === '#app') return { __vue__: { $children: [page] } };
+      if (selector === '.MTcontainer_content') return {};
+      if (selector === '.submitbtn') return button;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === '.examText .imgBG img') return state.images || [];
+      if (selector === '.quesGrade .input_btn') return inputs;
+      if (selector === '.MTcontainer_content .autosubmit input[type="checkbox"]') return checkbox.disabled ? [] : [checkbox];
+      return [];
+    }
+  };
+  const loc = options.location || { host: 'marking.jkxjxw.com', path: '/marking' };
+  const location = {
+    hostname: loc.host,
+    pathname: loc.path,
+    href: `https://${loc.host}${loc.path}?examId=exam&subjectId=subject&questionBlockId=block&isdp=1`
+  };
+  const windowObj = {
+    location,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout,
+    Event: class { constructor(type) { this.type = type; } },
+    HTMLInputElement: FakeInput
+  };
+  const context = {
+    console: { log() {}, warn() {}, error() {} },
+    window: windowObj,
+    document,
+    URL,
+    URLSearchParams,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout,
+    Event: windowObj.Event,
+    HTMLInputElement: FakeInput
+  };
+  context.globalThis = context;
+  const code = readSource('src/adapters/jiukexing.ts');
+  vm.createContext(context);
+  vm.runInContext(`${code}\n;globalThis.__jkx = { isJiukexingPlatform, jkxMarkingRoute, jkxFindPage, jkxTaskIdentifier, jkxTaskKey, jkxReadQuestion, jkxGetScoreInputs, jkxGatherAnswerImages, jkxState, jkxPrepareGrading, jkxFillScores, jkxSubmitGrade, jkxWaitForNextPaper, jkxCurrentIdentity, jkxCheckMaxScore, jkxRoundScores, jkxPaperIdentity, jkxIsRegradeMode, jkxAnswerUrls, jkxRecoverSubmission };`, context);
+  return { jkx: context.__jkx, page, inputs, endpoint, state, document, advance, checkbox, button };
+}
+
+test('九科星适配：平台识别、原生多小题题号与满分读取', () => {
+  const single = loadJiukexing();
+  assert.equal(single.jkx.isJiukexingPlatform(), true);
+  assert.equal(single.jkx.jkxMarkingRoute(), '/marking');
+  assert.equal(single.jkx.jkxIsRegradeMode(), false);
+  const question = single.jkx.jkxReadQuestion(single.document);
+  assert.equal(question.questionId, '13');
+  assert.equal(question.maxScore, 10);
+  assert.equal(JSON.stringify(question.subQuestions), '[]');
+  assert.equal(question.scanRecordId.includes('"A"'), true);
+  assert.equal(single.jkx.jkxCheckMaxScore(10, single.document).mismatch, false);
+  assert.equal(single.jkx.jkxCheckMaxScore(5, single.document).mismatch, true);
+
+  const multi = loadJiukexing({ units: 3, score: 4 });
+  const units = multi.jkx.jkxReadQuestion(multi.document);
+  assert.equal(units.questionId, '13,14,15');
+  assert.equal(units.maxScore, 12);
+  assert.equal(JSON.stringify(units.subQuestions.map((item) => [item.label, item.maxScore])), JSON.stringify([['13', 4], ['14', 4], ['15', 4]]));
+
+  const jxp = loadJiukexing({ location: { host: 'jxp.jkxjxw.com', path: '/exam-marking/marking/' } });
+  assert.equal(jxp.jkx.jkxFindPage() !== null, true);
+  const review = loadJiukexing({ location: { host: 'marking.jkxjxw.com', path: '/reviewMarking' } });
+  assert.equal(review.jkx.jkxIsRegradeMode(), true);
+  assert.equal(review.jkx.jkxReadQuestion(review.document), null);
+});
+
+test('九科星适配：填分前关闭自动提交、只触发 input 且校验半分与梯度', () => {
+  const f = loadJiukexing();
+  assert.equal(f.page.checked, true);
+  assert.equal(f.jkx.jkxFillScores([2.3]).ok, false);
+  assert.match(f.jkx.jkxFillScores([2.3]).error, /整数或半分/);
+  assert.equal(f.jkx.jkxFillScores([12]).ok, false);
+  assert.equal(f.jkx.jkxFillScores([5]).ok, true);
+  assert.equal(f.page.checked, false);
+  assert.equal(f.checkbox.checked, false);
+  assert.equal(JSON.stringify(f.state.events), JSON.stringify(['input']));
+  assert.equal(f.page.getGradeList[0].grade, '5');
+  assert.equal(f.state.cancelledAuto > 0, true);
+
+  const locked = loadJiukexing();
+  locked.page.lockScreen = true;
+  const result = locked.jkx.jkxFillScores([5]);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /继续阅卷/);
+
+  const auto = loadJiukexing();
+  auto.checkbox.disabled = true;
+  const blocked = auto.jkx.jkxFillScores([5]);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /自动提交/);
+
+  const step = loadJiukexing();
+  step.page.questionObj = { enableScoreStep: 1, intervalScore: 3 };
+  assert.equal(step.jkx.jkxFillScores([5]).ok, false);
+  assert.equal(step.jkx.jkxFillScores([6]).ok, true);
+});
+
+test('九科星适配：提交必须等原生保存回执 code===0 才确认，并识别明确刷新型失败', async () => {
+  const multi = loadJiukexing({ units: 2 });
+  assert.equal(multi.jkx.jkxFillScores([4, 2.5]).ok, true);
+  const outcome = await multi.jkx.jkxSubmitGrade();
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.confirmed, true);
+  assert.equal(multi.state.requests.length, 1);
+  assert.equal(multi.state.requests[0].studentScore, 6.5);
+  assert.equal(multi.state.requests[0].childList.length, 2);
+  assert.equal(multi.state.activities, 1);
+  assert.equal(multi.endpoint.submitScore, multi.state.original);
+
+  const repeat = await multi.jkx.jkxSubmitGrade();
+  assert.equal(repeat.ok, false, '成功后再次提交没有待提交分数，不应重复提交');
+  assert.equal(multi.state.requests.length, 1);
+
+  const failed = loadJiukexing();
+  failed.state.code = 'refresh';
+  assert.equal(failed.jkx.jkxFillScores([5]).ok, true);
+  const rejected = await failed.jkx.jkxSubmitGrade();
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.recoverable, true);
+  assert.match(rejected.reason, /提交失败/);
+  assert.equal(failed.endpoint.submitScore, failed.state.original);
+
+  const pending = loadJiukexing();
+  pending.state.advanceOnSuccess = false;
+  assert.equal(pending.jkx.jkxFillScores([5]).ok, true);
+  const identity = pending.jkx.jkxPaperIdentity();
+  const saved = await pending.jkx.jkxSubmitGrade();
+  assert.equal(saved.ok, true);
+  assert.equal(await pending.jkx.jkxWaitForNextPaper(identity, '', 30), false);
+  pending.advance('B', true);
+  assert.equal(await pending.jkx.jkxWaitForNextPaper(identity, '', 100), true);
+});
+
+test('九科星适配：整组作答图必须全部就绪并连续稳定', async () => {
+  const f = loadJiukexing({ images: 2 });
+  f.state.images[1].complete = false;
+  setTimeout(() => { f.state.images[1].complete = true; }, 10);
+  assert.equal(JSON.stringify(await f.jkx.jkxGatherAnswerImages(500)), JSON.stringify(['https://obs.test/A-0.jpg?part=0', 'https://obs.test/A-1.jpg?part=1']));
+
+  const missing = loadJiukexing({ images: 2 });
+  missing.state.images.pop();
+  assert.equal(JSON.stringify(await missing.jkx.jkxGatherAnswerImages(20)), '[]');
+});
+
+test('九科星已接入构建脚本头与主流程分支', () => {
+  const built = readFileSync(join(root, 'dist', '智阅批改助手.user.js'), 'utf8');
+  assert.match(built, /@match\s+\*:\/\/marking\.jkxjxw\.com\/\*/);
+  assert.match(built, /@match\s+\*:\/\/jxp\.jkxjxw\.com\/exam-marking\/\*/);
+  const main = readSource('src/main.ts');
+  assert.match(main, /jkxWaitForMarkingDocument/);
+  assert.match(main, /jkxFillScores\(scores, markingDoc\)/);
+  assert.match(main, /jkxSubmitGrade\(markingDoc\)/);
+  assert.match(main, /jkxWaitForNextPaper/);
+});

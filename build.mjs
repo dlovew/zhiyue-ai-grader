@@ -15,6 +15,7 @@ export const MODULES = [
   'src/adapters/zhixue.ts',
   'src/adapters/zhixue-hook.ts',
   'src/adapters/zhixue-jump.ts',
+  'src/adapters/jiukexing.ts',
   'src/infra/storage.ts',
   'src/config.ts',
   'src/core/rubric-library.ts',
@@ -42,10 +43,12 @@ const BANNER = `// ==UserScript==
 // @name         智阅批改助手
 // @namespace    zygr.local.grader
 // @version      ${VERSION}
-// @description  智学网阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
+// @description  智学网 / 九科星阅卷辅助：读取作答图并结合配置的评分标准进行多模态直评，支持历史导出。
 // @match        *://www.zhixue.com/*
 // @match        *://zhixue.com/*
 // @match        *://*.zhixue.com/*
+// @match        *://marking.jkxjxw.com/*
+// @match        *://jxp.jkxjxw.com/exam-marking/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue

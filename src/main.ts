@@ -285,11 +285,13 @@
     async function runGrade2() {
       if (busy) return false;
       if (!currentQuestion || !markingDoc) {
-        panel.showError("\u5C1A\u672A\u8BFB\u53D6\u5230\u9898\u76EE\uFF0C\u8BF7\u6253\u5F00\u667A\u5B66\u7F51\u9605\u5377\u9875");
+        panel.showError("尚未读取到题目，请打开阅卷页");
         return false;
       }
       // 满分以页面（接口优先）为准：不一致就自动写回配置，不再阻断批改。
-      const scoreCheck = checkMaxScore(config.context.maxScore, markingDoc);
+      const scoreCheck = isJiukexingPlatform()
+        ? jkxCheckMaxScore(config.context.maxScore, markingDoc)
+        : checkMaxScore(config.context.maxScore, markingDoc);
       if (scoreCheck.maxScore > 0 && scoreCheck.mismatch) {
         config.context.maxScore = scoreCheck.maxScore;
         saveConfig(config);
@@ -306,14 +308,14 @@
       try {
         await ensureVisionSupport();
         panel.setStage("\u7B49\u5F85\u4F5C\u7B54\u56FE\u7247\u7A33\u5B9A");
-        let images = await gatherAnswerImages();
-        if (images.length === 0) {
+        let images = isJiukexingPlatform() ? await jkxGatherAnswerImages() : await gatherAnswerImages();
+        if (images.length === 0 && !isJiukexingPlatform()) {
           // DOM 一直不稳或链接已过期时，用接口观察到的新鲜地址兜底。
           images = freshAnswerImages();
         }
         if (images.length === 0) throw new Error("\u4F5C\u7B54\u56FE\u7247\u5C1A\u672A\u7A33\u5B9A\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
         // 身份只取台账号与题号：跨账号一致，且不含会过期的签名。
-        const observedIdentity = currentHookIdentity();
+        const observedIdentity = isJiukexingPlatform() ? jkxCurrentIdentity() : currentHookIdentity();
         // 学号与试卷 ID 是「历史记录定位」的钥匙：记录列表只认学号，接口只认试卷 ID。
         const identity = observedIdentity && observedIdentity.scanRecordId
           ? {
@@ -360,7 +362,7 @@
           appendHistory(historyEntry, config.historyLimit);
           historyPanel.refresh(loadHistory());
         }
-        if (!identity) {
+        if (!identity && !isJiukexingPlatform()) {
           const gradedKeys = (currentQuestion.images || []).map(stableImageKey).join("|");
           void backfillIdentity(lastHistoryId, gradedKeys);
         }
@@ -466,41 +468,80 @@
         // 提交要等回执、最多几秒，这期间页面可能已经换卷，applyQuestion 会把 lastResult 清空。
         // 先用局部变量抓住这份结果，后面写历史、回缓存都只认它。
         const submittedResult = lastResult;
-        const inputs = getScoreInputs(markingDoc);
+        const inputs = isJiukexingPlatform() ? jkxGetScoreInputs(markingDoc) : getScoreInputs(markingDoc);
         // 打分框比小题分多时，硬填只会把第一个框写上、后面留空，必须拦住说清楚。
         if (inputs.length > 1 && submittedResult.subScores.length !== inputs.length) {
           panel.showError(`小题分未回全（${submittedResult.subScores.length}/${inputs.length}），请先补齐再提交`);
           return { ok: false, oldIdentity: null };
         }
-        const scores = inputs.length > 1 ? submittedResult.subScores.map((item) => item.score) : [Math.round(submittedResult.score * 10) / 10];
+        let scores = inputs.length > 1 ? submittedResult.subScores.map((item) => item.score) : [Math.round(submittedResult.score * 10) / 10];
+        if (isJiukexingPlatform()) {
+          // 九科星只接受整数或半分：按最近半分取整并回显，保证面板看到的分数与写入一致。
+          const rounded = jkxRoundScores(scores, inputs);
+          if (rounded.changed) {
+            scores = rounded.scores;
+            if (inputs.length > 1) {
+              submittedResult.subScores = submittedResult.subScores.map((item, index) => ({ ...item, score: scores[index] }));
+              submittedResult.score = Math.round(scores.reduce((sum, value) => sum + value, 0) * 10) / 10;
+            } else {
+              submittedResult.score = scores[0];
+            }
+            lastResult = submittedResult;
+            panel.setResult(lastResult);
+            panel.toast(`九科星只支持整数或半分，已取整为 ${scores.join("、")}`);
+          }
+        }
         const label = scores.length > 1 ? `\u5404\u5C0F\u9898\u5206\u6570 ${scores.join("\u3001")}` : `${scores[0]} \u5206`;
         if (!options.silent && !options.skipConfirm && !window.confirm(`\u786E\u8BA4\u5199\u5165${label}\u5E76\u63D0\u4EA4\uFF1F`)) {
           return { ok: false, oldIdentity: null };
         }
-        const oldIdentity = getPaperIdentity();
+        const oldIdentity = isJiukexingPlatform() ? jkxPaperIdentity() : getPaperIdentity();
         // 换卷判据需要提交前的 scanRecordId；接口没给就留空、退回图片判定。
-        const oldScan = currentScanRecordId();
+        const oldScan = isJiukexingPlatform() ? "" : currentScanRecordId();
         // 填分必须回读一致才算写入成功，否则宁可不提交。
-        const filled = fillScores(scores, markingDoc);
+        const filled = isJiukexingPlatform() ? jkxFillScores(scores, markingDoc) : fillScores(scores, markingDoc);
         if (!filled.ok) {
           panel.showError(`\u5206\u6570\u672A\u5199\u5165\uFF0C\u5DF2\u4E2D\u6B62\u63D0\u4EA4\uFF1A${filled.error}`);
           return { ok: false, oldIdentity };
         }
-        // iframe 可能刚被路由替换，提交前再确认一次观察器存活。
-        ensureZhixueHook(markingDoc);
-        resetCommitSignal();
-        if (!submitGrade(markingDoc)) {
-          panel.showError("\u5206\u6570\u5DF2\u586B\u5165\uFF0C\u4F46\u672A\u627E\u5230\u63D0\u4EA4\u6309\u94AE\uFF0C\u8BF7\u624B\u52A8\u63D0\u4EA4");
-          return { ok: false, oldIdentity };
+        let verdict;
+        if (isJiukexingPlatform()) {
+          verdict = await jkxSubmitGrade(markingDoc);
+          if (!verdict.ok && verdict.recoverable) {
+            const recovered = await jkxRecoverSubmission();
+            if (recovered) {
+              // 平台已换到下一份卷：旧结果必须作废，避免老师把旧分数填到新答卷上。
+              lastResult = null;
+              panel.clearResult();
+              panel.setSubtitle("九科星提交失败，已取下一份答卷，请重新批改");
+            }
+            verdict = {
+              ok: false,
+              confirmed: false,
+              inferred: false,
+              reason: recovered
+                ? "九科星提交失败，已自动取下一份答卷，请核对阅卷记录后重新批改"
+                : (jkxLastSubmitError || verdict.reason)
+            };
+          }
+          lastSubmitAt = Date.now();
+        } else {
+          // iframe 可能刚被路由替换，提交前再确认一次观察器存活。
+          ensureZhixueHook(markingDoc);
+          resetCommitSignal();
+          if (!submitGrade(markingDoc)) {
+            panel.showError("\u5206\u6570\u5DF2\u586B\u5165\uFF0C\u4F46\u672A\u627E\u5230\u63D0\u4EA4\u6309\u94AE\uFF0C\u8BF7\u624B\u52A8\u63D0\u4EA4");
+            return { ok: false, oldIdentity };
+          }
+          lastSubmitAt = Date.now();
+          // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
+          const observed = hookActive();
+          const signal = observed ? await waitCommitSignal(2500) : null;
+          // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
+          // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
+          const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
+          verdict = judgeSubmit(observed, signal, changed);
         }
-        lastSubmitAt = Date.now();
-        // 有接口观察器就以平台回执为准（最多等 2.5 秒）；没有观察器时保持旧行为。
-        const observed = hookActive();
-        const signal = observed ? await waitCommitSignal(2500) : null;
-        // 回执丢了、回执认不出来，都不代表没提交：再看一眼卷子有没有真的换，
-        // 避免把成功提交误报成失败后老师重复提交（旧写法只在 !signal 时探测，unknown 永远走不到）。
-        const changed = observed && shouldProbePaperChange(signal) ? await waitPaperChanged(oldIdentity, oldScan, 3e3) : false;
-        const verdict = judgeSubmit(observed, signal, changed);
         if (!verdict.ok) {
           panel.showError(verdict.reason);
           return { ok: false, oldIdentity };
@@ -522,7 +563,7 @@
         // 题号/试卷 ID 以刚写进历史的那条为准：此刻 currentQuestion 可能已经换成下一份了。
         const submittedEntry = loadHistory().find((entry) => entry.id === submittedHistoryId);
         const submittedIdentity = submittedEntry?.question?.identity || null;
-        if (submittedHistoryId) {
+        if (submittedHistoryId && !isJiukexingPlatform()) {
           const fallbackIdentity = submittedIdentity || {
             scanRecordId: "",
             topicNumStr: submittedEntry?.question?.topicNumStr || "",
@@ -573,7 +614,7 @@
                 ? "\u5DF2\u63D0\u4EA4\uFF08\u672A\u62FF\u5230\u56DE\u6267\uFF0C\u4F46\u9875\u9762\u5DF2\u6362\u5377\uFF09"
                 : "\u5DF2\u63D0\u4EA4"
           );
-          void waitForNextPaper(oldIdentity, oldScan).then((changed) => {
+          void (isJiukexingPlatform() ? jkxWaitForNextPaper(oldIdentity, oldScan) : waitForNextPaper(oldIdentity, oldScan)).then((changed) => {
             if (changed) void detect();
             else panel.setSubtitle("\u672A\u68C0\u6D4B\u5230\u6362\u5377\uFF0C\u53EF\u7EE7\u7EED\u4EBA\u5DE5\u64CD\u4F5C");
           });
@@ -587,6 +628,10 @@
     }
     // 历史记录定位：切题号 → 学号换记录 id → 调页面自己的回评方法 → 重新读题号与满分。
     async function jumpToHistory(entry, options = {}) {
+      if (isJiukexingPlatform()) {
+        panel.toast("九科星暂不支持历史定位，请人工在阅卷记录里找这份卷子");
+        return;
+      }
       if (autoMode) {
         panel.toast("\u8FDE\u7EED\u6279\u9605\u4E2D\u4E0D\u80FD\u5B9A\u4F4D\uFF0C\u8BF7\u5148\u505C\u6B62");
         return;
@@ -729,7 +774,9 @@
         const submitted = await submitResult({ silent: true });
         if (!submitted.ok || !autoMode || autoStopRequested) break;
         panel.setSubtitle(`\u8FDE\u7EED\u6279\u9605\u4E2D \xB7 \u7B2C ${count} \u4EFD\u5DF2\u63D0\u4EA4\uFF0C\u7B49\u5F85\u6362\u5377\uFF08\u53EF\u5207\u6362\u5230\u5176\u4ED6\u6807\u7B7E\u9875\uFF09`);
-        const changed = await waitForNextPaper(submitted.oldIdentity, submitted.oldScan);
+        const changed = isJiukexingPlatform()
+          ? await jkxWaitForNextPaper(submitted.oldIdentity, submitted.oldScan)
+          : await waitForNextPaper(submitted.oldIdentity, submitted.oldScan);
         if (!changed || !autoMode || autoStopRequested) {
           if (autoMode) panel.showError("\u7B49\u5F85\u6362\u5377\u8D85\u65F6\uFF0C\u8FDE\u7EED\u6279\u9605\u5DF2\u505C\u6B62\u3002\u82E5\u521A\u624D\u5207\u6362\u4E86\u754C\u9762\uFF0C\u8BF7\u786E\u8BA4\u9605\u5377\u9875\u4ECD\u6253\u5F00\u4E14\u5DF2\u663E\u793A\u65B0\u4F5C\u7B54\u56FE\u540E\u91CD\u65B0\u5F00\u59CB");
           break;
@@ -747,11 +794,14 @@
       detecting = true;
       window.clearTimeout(detectTimer);
       try {
-        if (!isZhixueHost()) {
+        if (!isZhixueHost() && !isJiukexingPlatform()) {
           panel.setSubtitle("\u5F53\u524D\u975E\u9605\u5377\u9875\u9762");
           return;
         }
-        const doc = await waitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs);
+        const jkx = isJiukexingPlatform();
+        const doc = jkx
+          ? await jkxWaitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs)
+          : await waitForMarkingDocument(waitMs === void 0 ? 1e4 : waitMs);
         if (!doc) {
           panel.setSubtitle("\u672A\u68C0\u6D4B\u5230\u9605\u5377\u63A7\u4EF6");
           // 智学网是「容器 + iframe」的 SPA：启动时 iframe 还停在试卷列表，
@@ -763,11 +813,18 @@
           return;
         }
         markingDoc = doc;
-        // 每次拿到阅卷文档都校验一次：平台路由切换会换掉 iframe，旧 hook 随之失效。
-        ensureZhixueHook(doc);
-        applyQuestion(readQuestion(doc));
-        updateProgress();
-        watchDocument(doc);
+        if (jkx) {
+          if (jkxIsRegradeMode()) panel.setSubtitle("九科星回评页面暂不支持自动批改");
+          applyQuestion(jkxReadQuestion(doc));
+          updateProgress();
+          watchDocument(doc);
+        } else {
+          // 每次拿到阅卷文档都校验一次：平台路由切换会换掉 iframe，旧 hook 随之失效。
+          ensureZhixueHook(doc);
+          applyQuestion(readQuestion(doc));
+          updateProgress();
+          watchDocument(doc);
+        }
       } finally {
         detecting = false;
       }
@@ -825,7 +882,7 @@
     }
     // 进度条：页面文本「初评已阅量/任务量」优先，接口计数兜底。
     function updateProgress() {
-      const progress = readProgress(markingDoc);
+      const progress = isJiukexingPlatform() ? jkxReadProgress(markingDoc) : readProgress(markingDoc);
       panel.setProgress(progress ? `\u5DF2\u6279 ${progress.marked} / \u4EFB\u52A1 ${progress.todo}` : "");
     }
     // 只盯题号/作答图/进度这几个容器：监听整个 body 会让「阅卷记录」这种大列表
@@ -834,6 +891,44 @@
       observer?.disconnect();
       window.clearTimeout(observerTimer);
       window.clearInterval(watchTimer);
+      if (isJiukexingPlatform()) {
+        const refreshJkx = () => {
+          applyQuestion(jkxReadQuestion(doc));
+          updateProgress();
+        };
+        const root = document.querySelector("#app") || document.documentElement;
+        const scheduleJkx = () => {
+          // 页面有倒计时等高频节点更新时，不能每次变动都把刷新往后拖。
+          if (observerTimer) return;
+          observerTimer = window.setTimeout(() => {
+            observerTimer = 0;
+            refreshJkx();
+          }, 600);
+        };
+        observer = new MutationObserver(scheduleJkx);
+        if (root) observer.observe(root, { childList: true, subtree: true, characterData: true });
+        let lastJkxKey = jkxQuickKey();
+        watchTimer = window.setInterval(() => {
+          if (!jkxFindPage()) {
+            if (!redetecting) {
+              redetecting = true;
+              void detect(0).finally(() => {
+                redetecting = false;
+              });
+            }
+            return;
+          }
+          const key = jkxQuickKey();
+          if (key === lastJkxKey) return;
+          lastJkxKey = key;
+          window.clearTimeout(observerTimer);
+          observerTimer = window.setTimeout(() => {
+            observerTimer = 0;
+            refreshJkx();
+          }, 0);
+        }, 2000);
+        return;
+      }
       // doc 可能是 iframe 文档，也可能是 wujie 的 shadow root（没有 body）。
       const scope = doc.body || doc;
       if (!scope) return;

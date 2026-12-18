@@ -15,11 +15,22 @@
     // 观察器拿到试卷 ID 后，即使 question.identity 还没补上，也用真实 ID 当槽位，
     // 否则同一份卷会先存进 "paper|43,1"、再存进 "<真实ID>|43,1"，切题时读不到自己刚存的标准。
     try {
-      if (typeof hookCurrentField !== "function") return "";
-      return String(hookCurrentField("markingPaperId") || "").trim();
+      if (typeof hookCurrentField === "function") {
+        const id = String(hookCurrentField("markingPaperId") || "").trim();
+        if (id) return id;
+      }
     } catch {
-      return "";
+      /* 观察器不可用时看过平台兜底 */
     }
+    // 九科星没有智学网式观察器：用「考试 + 科目 + 题块」当槽位，切卷不换题块、标准保持同一份。
+    try {
+      if (typeof isJiukexingPlatform === "function" && isJiukexingPlatform() && typeof jkxTaskKey === "function") {
+        return String(jkxTaskKey() || "").trim();
+      }
+    } catch {
+      /* 平台识别失败按通用槽位处理 */
+    }
+    return "";
   }
   function rubricSlotKey(question) {
     const identity = question?.identity || {};
